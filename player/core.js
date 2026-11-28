@@ -6,19 +6,60 @@ export const BUTTONS = Object.freeze({
   B: 0, Y: 1, SELECT: 2, START: 3, UP: 4, DOWN: 5, LEFT: 6, RIGHT: 7, A: 8, X: 9, L: 10, R: 11,
 });
 
-// which core runs a game, from its first bytes (never its file name)
+// which core runs a game, from its first bytes (never its file name). The SNES has no magic number, so it comes after
+// the systems that do and before the GBA, whose one fixed byte a SNES game has by chance 1 time in 256
 export function detectSystem(bytes) {
   if (bytes.length >= 16 && bytes[0] === 0x4E && bytes[1] === 0x45 && bytes[2] === 0x53 && bytes[3] === 0x1A) {
     return {system: 'nes', core: 'fceumm', extension: 'nes'};
-  }
-  if (bytes.length >= 0xC0 && bytes[0xB2] === 0x96) {
-    return {system: 'gba', core: 'mgba', extension: 'gba'};
   }
   // the Game Boy header's logo starts at 0x104 with ce ed 66 66; checked by its first bytes only
   if (bytes.length >= 0x150 && bytes[0x104] === 0xCE && bytes[0x105] === 0xED && bytes[0x106] === 0x66 && bytes[0x107] === 0x66) {
     return {system: (bytes[0x143] & 0x80) ? 'gbc' : 'gb', core: 'mgba', extension: (bytes[0x143] & 0x80) ? 'gbc' : 'gb'};
   }
+  if (isSnes(bytes)) {
+    return {system: 'snes', core: 'supafaust', extension: 'sfc'};
+  }
+  if (bytes.length >= 0xC0 && bytes[0xB2] === 0x96) {
+    return {system: 'gba', core: 'mgba', extension: 'gba'};
+  }
   return null;
+}
+
+// Supafaust's own header search (snes_faust/cart.cpp): past a 512-byte copier header, a LoROM, HiROM or ExHiROM
+// header whose reset vector points into ROM, with sane size bytes, and either a checksum that matches its complement
+// or (homebrew often leaves the checksum out) a plausible map mode, chipset and region
+const SNES_MAX = 8 * 1024 * 1024;
+
+function isSnes(bytes) {
+  const skip = ((bytes.length & 0x7FFF) === 512) ? 512 : 0;
+  const size = bytes.length - skip;
+  if (size < 0x8000 || size > SNES_MAX) {
+    return false;
+  }
+  const bases = [0x7FC0, 0xFFC0];
+  if (size >= 4 * 1024 * 1024 + 0x8000) {
+    bases.push(0x407FC0, 0x40FFC0);
+  }
+  for (const base of bases) {
+    const at = skip + base;
+    if (at + 0x40 > bytes.length) {
+      continue;
+    }
+    const reset = bytes[at + 0x3C] | (bytes[at + 0x3D] << 8);
+    const map = bytes[at + 0x15];
+    const chipset = bytes[at + 0x16];
+    const romSize = bytes[at + 0x17];
+    const ramSize = bytes[at + 0x18];
+    const region = bytes[at + 0x19];
+    if (reset < 0x8000 || romSize < 0x01 || romSize > 0x0D || ramSize > 0x09) {
+      continue;
+    }
+    const checked = bytes[at + 0x1C] === (bytes[at + 0x1E] ^ 0xFF) && bytes[at + 0x1D] === (bytes[at + 0x1F] ^ 0xFF);
+    if (checked || ((map & 0xEE) === 0x20 && (chipset === 0x00 || chipset === 0x02) && region <= 0x14)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export async function sha1Hex(bytes) {

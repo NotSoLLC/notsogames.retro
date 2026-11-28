@@ -53,7 +53,7 @@ function check(label, ok, detail = '') {
   }
 }
 
-for (const file of ['probe.nes', 'probe.gba']) {
+for (const file of ['probe.nes', 'probe.gb', 'probe.sfc', 'probe.gba']) {
   const game = new Uint8Array(readFileSync(join(dist, file)));
   const detected = detectSystem(game);
   check(`${file}: detected`, detected !== null, JSON.stringify(detected));

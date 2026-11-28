@@ -74,7 +74,9 @@ body {
   margin-bottom: 10px;
 }
 
-body:not(.gba) .shoulders {
+/* a console without shoulder buttons keeps their row's space, so the pad doesn't jump between games */
+.shoulder[hidden] {
+  display: flex;
   visibility: hidden;
 }
 
@@ -140,6 +142,42 @@ body:not(.gba) .shoulders {
 .face.b {
   left: 0;
   bottom: 8px;
+}
+
+.face[hidden] {
+  display: none;
+}
+
+/* the SNES pad's diamond: X top, Y left, A right, B bottom */
+body[data-system="snes"] .faces {
+  width: 148px;
+  height: 148px;
+}
+
+body[data-system="snes"] .face {
+  width: 52px;
+  height: 52px;
+  font-size: 16px;
+}
+
+body[data-system="snes"] .face.x {
+  top: 0;
+  left: 48px;
+}
+
+body[data-system="snes"] .face.y {
+  top: 48px;
+  left: 0;
+}
+
+body[data-system="snes"] .face.a {
+  top: 48px;
+  right: 0;
+}
+
+body[data-system="snes"] .face.b {
+  bottom: 0;
+  left: 48px;
 }
 
 /* the d-pad is one surface: the direction comes from where the finger is on it, so sliding and diagonals work */

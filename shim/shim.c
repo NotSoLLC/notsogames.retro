@@ -18,7 +18,7 @@
 // the buttons a core gets: only the console's own (B, Select, Start, the d-pad, A, L, R). Cores map the rest to
 // frontend extras with state outside the save state (mGBA's turbo counter for X/Y/L2/R2 and its light sensor on L3/R3,
 // FCEUmm's turbo A/B), which makes a rolled-back game drift from one that never rolled back. A core for a console with
-// X/Y (SNES) builds with its own -DNR_BUTTONS
+// X/Y (SNES, Supafaust) builds with its own -DNR_BUTTONS=0x0FFFu
 #ifndef NR_BUTTONS
 #define NR_BUTTONS 0x0DFDu
 #endif
@@ -57,6 +57,32 @@ static const struct nr_option options[] = {
   {"mgba_frameskip", "0"},
   {"mgba_sgb_borders", "OFF"},
   {"mgba_idle_optimization", "Remove Known"},
+  // Game Boy / Color: the model the cartridge asks for (a Color game on a Color, the rest on the original or a Super
+  // Game Boy), grey shades for the original's games, no palettes borrowed from the Color's boot ROM
+  {"mgba_gb_model", "Autodetect"},
+  {"mgba_gb_colors", "Grayscale"},
+  {"mgba_gb_colors_preset", "0"},
+  // Supafaust (SNES): one thread (wasm here has none, see the Dockerfile's patch), no run-ahead (a hidden second
+  // emulation step outside what netplay rolls back), no thread affinity calls, a fixed 48 kHz for the page's audio
+  {"supafaust_renderer", "st"},
+  {"supafaust_run_ahead", "disabled"},
+  {"supafaust_thread_affinity_emu", "0x0"},
+  {"supafaust_thread_affinity_ppu", "0x0"},
+  {"supafaust_audio_rate", "48000"},
+  {"supafaust_pixel_format", "rgb565"},
+  {"supafaust_correct_aspect", "enabled"},
+  {"supafaust_h_filter", "phr256blend_auto512"},
+  {"supafaust_deinterlacer", "bob_offset"},
+  {"supafaust_region", "auto"},
+  {"supafaust_frame_begin_vblank", "enabled"},
+  {"supafaust_multitap", "disabled"},
+  {"supafaust_cx4_clock_rate", "100"},
+  {"supafaust_superfx_clock_rate", "100"},
+  {"supafaust_superfx_icache", "disabled"},
+  {"supafaust_slstart", "0"},
+  {"supafaust_slend", "223"},
+  {"supafaust_slstartp", "0"},
+  {"supafaust_slendp", "238"},
   {"fceumm_region", "Auto"},
   {"fceumm_sndquality", "Low"},
   {"fceumm_overscan_h", "disabled"},
@@ -294,9 +320,10 @@ EMSCRIPTEN_KEEPALIVE void nr_set_output(int video, int audio) {
 
 #ifdef NR_CANONICAL_LOAD
 // mGBA ends its next frame a few cycles off after a state load compared with a run that never loaded one (the state
-// itself is equal; found 2026-11-27, test/netplay.mjs). A rolled-back game would drift from the others, so with this
-// every frame starts from a freshly loaded state and a replayed frame takes the same path as a normal one. ~0.1 ms a
-// frame for a 516 KB GBA state
+// itself is equal; found 2026-11-27, test/netplay.mjs). Supafaust is the same the other way: saving a state changes
+// how the following frames run (2026-11-28: one extra save diverged by frame 59). A rolled-back game would drift from
+// the others, so with this every frame starts from a freshly saved and loaded state and every frame takes the same path,
+// saved or not. ~0.1 ms a frame for a 516 KB GBA state, ~0.03 ms for Supafaust's 262 KB
 static uint8_t *canonical_state = NULL;
 static size_t canonical_size = 0;
 

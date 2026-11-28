@@ -17,15 +17,18 @@
   <!-- the touch controls: shown on touch screens, or when the page asks for them -->
   <div id="pad" hidden>
     <div class="shoulders">
-      <button class="key shoulder" data-button="L" aria-label="L">L</button>
-      <button class="key shoulder" data-button="R" aria-label="R">R</button>
+      <button class="key shoulder" data-button="L" data-extra aria-label="L" hidden>L</button>
+      <button class="key shoulder" data-button="R" data-extra aria-label="R" hidden>R</button>
     </div>
     <div class="row">
       <div id="dpad" class="dpad" aria-label="D-pad">
         <span class="arm up"></span><span class="arm right"></span><span class="arm down"></span><span class="arm left"></span>
         <span class="hub"></span>
       </div>
+      <!-- a diamond like the SNES pad's when X and Y show (Y left, X top), the two of the others' pads otherwise -->
       <div class="faces">
+        <button class="key face x" data-button="X" data-extra aria-label="X" hidden>X</button>
+        <button class="key face y" data-button="Y" data-extra aria-label="Y" hidden>Y</button>
         <button class="key face b" data-button="B" aria-label="B">B</button>
         <button class="key face a" data-button="A" aria-label="A">A</button>
       </div>

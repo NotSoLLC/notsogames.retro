@@ -1,4 +1,4 @@
-// The Retro player: one game at a time in one of the cores (../fceumm.mjs, ../mgba.mjs), drawn on a canvas, played
+// The Retro player: one game at a time in one of the cores (../fceumm.mjs, ../mgba.mjs, ../supafaust.mjs), drawn on a canvas, played
 // with a keyboard, a gamepad or the touch controls. It only ever runs in an iframe of NotSoGames' Retro screen
 // (notsogames.com and the Discord Activity), on the same origin, and does what that page asks over postMessage. The
 // page keeps the games and saves; this page never stores, fetches or sends a game anywhere. A game's bytes arrive in a
@@ -6,7 +6,7 @@
 //
 // Messages, both ways: {protocol: 'nsg-retro', v: 1, type, id?, ...}. `id` pairs an answer with its request.
 //   page → player: load {system, rom, sram}, pause, resume, reset, state_save, state_load {data}, sram, settings
-//                  {volume, muted, touch}, unload
+//                  {volume, muted, touch, keys: {button: [KeyboardEvent.code]}}, unload
 //   player → page: ready, loaded {system, core, version, fps, saveRam}, state {data, frame}, state_loaded,
 //                  sram {data} (also unasked, once a battery save settles), audio {state}, menu (Escape: the page has
 //                  its own menu button), error {code, message}
@@ -20,15 +20,26 @@ const VERSION = 1;
 const BASE = new URL('../', import.meta.url);
 const CORES = Object.freeze({
   nes: {core: 'fceumm', extension: 'nes'},
+  gb: {core: 'mgba', extension: 'gb'},
+  gbc: {core: 'mgba', extension: 'gbc'},
+  snes: {core: 'supafaust', extension: 'sfc'},
   gba: {core: 'mgba', extension: 'gba'},
 });
-const KEYS = Object.freeze({
-  ArrowUp: 'UP', ArrowDown: 'DOWN', ArrowLeft: 'LEFT', ArrowRight: 'RIGHT',
-  KeyX: 'A', KeyZ: 'B', Enter: 'START', ShiftRight: 'SELECT', Backspace: 'SELECT', KeyA: 'L', KeyS: 'R',
+// the buttons each console has beyond the d-pad, A, B, Start and Select (touch controls show only these)
+const EXTRA_BUTTONS = Object.freeze({
+  nes: [], gb: [], gbc: [], snes: ['X', 'Y', 'L', 'R'], gba: ['L', 'R'],
 });
-// the standard gamepad mapping in Nintendo's layout: the bottom button is B, the right one A
+// the keyboard until the page sends its own (the viewer's, changeable in its menu): `KeyboardEvent.code` → button
+const DEFAULT_KEYS = Object.freeze({
+  ArrowUp: 'UP', ArrowDown: 'DOWN', ArrowLeft: 'LEFT', ArrowRight: 'RIGHT',
+  KeyX: 'A', KeyZ: 'B', KeyS: 'X', KeyA: 'Y', Enter: 'START', ShiftRight: 'SELECT', Backspace: 'SELECT', KeyQ: 'L',
+  KeyW: 'R',
+});
+const CONSOLE_BUTTONS = new Set(['UP', 'DOWN', 'LEFT', 'RIGHT', 'A', 'B', 'X', 'Y', 'START', 'SELECT', 'L', 'R']);
+// the standard gamepad mapping in Nintendo's layout: the bottom button is B, the right one A, the left Y, the top X.
+// Cores without X/Y never see them (the shim's NR_BUTTONS)
 const PAD_BUTTONS = Object.freeze({
-  0: 'B', 1: 'A', 4: 'L', 5: 'R', 8: 'SELECT', 9: 'START', 12: 'UP', 13: 'DOWN', 14: 'LEFT', 15: 'RIGHT',
+  0: 'B', 1: 'A', 2: 'Y', 3: 'X', 4: 'L', 5: 'R', 8: 'SELECT', 9: 'START', 12: 'UP', 13: 'DOWN', 14: 'LEFT', 15: 'RIGHT',
 });
 const STICK_THRESHOLD = 0.5;
 // frames caught up in one animation frame after a stall (a slow frame, a hidden tab), more are dropped
@@ -59,6 +70,7 @@ let audio = null;
 let gain = null;
 let audioTime = 0;
 let settings = {volume: 1, muted: false, touch: 'auto'};
+let keys = new Map(Object.entries(DEFAULT_KEYS));
 
 
 // ---- talking to the page ----
@@ -197,7 +209,10 @@ async function load(message) {
     sramDirty: false,
     sramChangedAt: 0,
   };
-  document.body.classList.toggle('gba', message.system === 'gba');
+  document.body.dataset.system = message.system;
+  for (const key of pad.querySelectorAll('[data-extra]')) {
+    key.hidden = !EXTRA_BUTTONS[message.system].includes(key.dataset.button);
+  }
   image = null;
   startAudio();
   layout();
@@ -418,8 +433,27 @@ function applySettings(message) {
     muted: (typeof message.muted === 'boolean') ? message.muted : settings.muted,
     touch: (['auto', 'on', 'off'].includes(message.touch)) ? message.touch : settings.touch,
   };
+  if (message.keys && typeof message.keys === 'object') {
+    keys = keyMap(message.keys);
+  }
   applyVolume();
   applyTouch();
+}
+
+// the page's bindings ({button: [codes]}) the other way round. Escape stays the menu's
+function keyMap(bindings) {
+  const map = new Map();
+  for (const [ button, codes ] of Object.entries(bindings)) {
+    if (!CONSOLE_BUTTONS.has(button) || !Array.isArray(codes)) {
+      continue;
+    }
+    for (const code of codes) {
+      if (typeof code === 'string' && code !== 'Escape' && !map.has(code)) {
+        map.set(code, button);
+      }
+    }
+  }
+  return map;
 }
 
 function applyTouch() {
@@ -471,7 +505,7 @@ window.addEventListener('keydown', (event) => {
     post({type: 'menu'});
     return;
   }
-  const button = KEYS[event.code];
+  const button = keys.get(event.code);
   if (!button || event.ctrlKey || event.metaKey || event.altKey) {
     return;
   }
@@ -481,7 +515,7 @@ window.addEventListener('keydown', (event) => {
   }
 });
 window.addEventListener('keyup', (event) => {
-  const button = KEYS[event.code];
+  const button = keys.get(event.code);
   if (button) {
     event.preventDefault();
     keysHeld.delete(button);
