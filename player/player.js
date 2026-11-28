@@ -8,8 +8,9 @@
 //   page → player: load {system, rom, sram}, pause, resume, reset, state_save, state_load {data}, sram, settings
 //                  {volume, muted, touch, keys: {button: [KeyboardEvent.code]}}, unload
 //   player → page: ready, loaded {system, core, version, fps, saveRam}, state {data, frame}, state_loaded,
-//                  sram {data} (also unasked, once a battery save settles), audio {state}, menu (Escape: the page has
-//                  its own menu button), error {code, message}
+//                  sram {data} (also unasked, once a battery save settles), audio {state}, menu (Escape, or a
+//                  gamepad's Select + Start held together for MENU_HOLD_MS: the page has its own menu button),
+//                  error {code, message}
 
 import { BUTTONS, RetroCore, stateHash } from '../core.js';
 
@@ -42,6 +43,11 @@ const PAD_BUTTONS = Object.freeze({
   0: 'B', 1: 'A', 2: 'Y', 3: 'X', 4: 'L', 5: 'R', 8: 'SELECT', 9: 'START', 12: 'UP', 13: 'DOWN', 14: 'LEFT', 15: 'RIGHT',
 });
 const STICK_THRESHOLD = 0.5;
+// Select + Start held together this long on a gamepad asks the page for its menu, like Escape. Only those two (the
+// d-pad and stick aside): with a face or shoulder button too it's the game's (A + B + Select + Start resets some games)
+const MENU_HOLD_MS = 500;
+const MENU_CHORD = (1 << BUTTONS.SELECT) | (1 << BUTTONS.START);
+const NOT_IN_CHORD = ['A', 'B', 'X', 'Y', 'L', 'R'].reduce((mask, button) => mask | (1 << BUTTONS[button]), 0);
 // frames caught up in one animation frame after a stall (a slow frame, a hidden tab), more are dropped
 const MAX_CATCH_UP = 3;
 // how often the battery save is looked at, and how long it stays the same before the page gets it
@@ -66,6 +72,9 @@ let image = null;
 const keysHeld = new Set();
 // pointer id → the buttons that finger is on
 const touches = new Map();
+// gamepad index → its Select + Start hold: when it began, and `settled` once it asked for the menu or can't any more
+// (let go of one, another button joined, the game paused). Neither button reaches the game until both are let go
+const padHolds = new Map();
 let audio = null;
 let gain = null;
 let audioTime = 0;
@@ -237,6 +246,10 @@ function setPaused(value) {
   if (value) {
     keysHeld.clear();
     touches.clear();
+    // a hold that's still down when the game comes back doesn't ask again, or press anything, until it's let go
+    for (const hold of padHolds.values()) {
+      hold.settled = true;
+    }
     drawPad();
     if (game?.sramDirty) {
       postSaveRam(null, false);
@@ -311,8 +324,10 @@ function step(now) {
   owed = Math.min(owed + (now - last) / (1000 / core.fps), MAX_CATCH_UP);
   last = now;
   let ran = false;
+  // the gamepads once per screen frame (the menu hold is timed here)
+  const pads = owed >= 1 ? gamepadMask(now) : 0;
   while (owed >= 1) {
-    core.setInput(0, inputMask());
+    core.setInput(0, inputMask(pads));
     core.runFrame(true, true);
     queueAudio(core.audio(), core.sampleRate);
     checkSaveRam(now);
@@ -467,8 +482,8 @@ applyTouch();
 
 // ---- input ----
 
-function inputMask() {
-  let mask = 0;
+function inputMask(pads) {
+  let mask = pads;
   for (const button of keysHeld) {
     mask |= 1 << BUTTONS[button];
   }
@@ -477,26 +492,62 @@ function inputMask() {
       mask |= 1 << BUTTONS[button];
     }
   }
+  return mask;
+}
+
+// what the gamepads press, less a Select + Start menu hold
+function gamepadMask(now) {
+  let mask = 0;
   try {
     for (const gamepad of navigator.getGamepads?.() ?? []) {
       if (!gamepad) {
         continue;
       }
+      let buttons = 0;
       for (const [ index, button ] of Object.entries(PAD_BUTTONS)) {
         if (gamepad.buttons[Number(index)]?.pressed) {
-          mask |= 1 << BUTTONS[button];
+          buttons |= 1 << BUTTONS[button];
         }
       }
       const [ x = 0, y = 0 ] = gamepad.axes;
-      if (x <= -STICK_THRESHOLD) mask |= 1 << BUTTONS.LEFT;
-      if (x >= STICK_THRESHOLD) mask |= 1 << BUTTONS.RIGHT;
-      if (y <= -STICK_THRESHOLD) mask |= 1 << BUTTONS.UP;
-      if (y >= STICK_THRESHOLD) mask |= 1 << BUTTONS.DOWN;
+      if (x <= -STICK_THRESHOLD) buttons |= 1 << BUTTONS.LEFT;
+      if (x >= STICK_THRESHOLD) buttons |= 1 << BUTTONS.RIGHT;
+      if (y <= -STICK_THRESHOLD) buttons |= 1 << BUTTONS.UP;
+      if (y >= STICK_THRESHOLD) buttons |= 1 << BUTTONS.DOWN;
+      mask |= withoutMenuHold(gamepad.index, buttons, now);
     }
   } catch {
     // the frame doesn't allow gamepads here
   }
   return mask;
+}
+
+// Select or Start alone goes to the game as it is. Both down (and no face or shoulder button) starts a hold: from then
+// on neither reaches the game, so it never sees them pressed together or one left held, and MENU_HOLD_MS later the
+// page is asked for its menu, once. The hold ends when both are let go
+function withoutMenuHold(index, buttons, now) {
+  const chord = (buttons & MENU_CHORD) === MENU_CHORD && (buttons & NOT_IN_CHORD) === 0;
+  let hold = padHolds.get(index);
+  if (!hold) {
+    if (!chord) {
+      return buttons;
+    }
+    hold = {since: now, settled: false};
+    padHolds.set(index, hold);
+  }
+  if ((buttons & MENU_CHORD) === 0) {
+    padHolds.delete(index);
+    return buttons;
+  }
+  if (!hold.settled) {
+    if (!chord) {
+      hold.settled = true;
+    } else if (now - hold.since >= MENU_HOLD_MS) {
+      hold.settled = true;
+      post({type: 'menu'});
+    }
+  }
+  return buttons & ~MENU_CHORD;
 }
 
 window.addEventListener('keydown', (event) => {
