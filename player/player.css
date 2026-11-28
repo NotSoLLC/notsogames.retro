@@ -1,0 +1,228 @@
+/* The Retro player's page: the game screen, scaled by whole steps where it fits, and the touch controls under it (or
+   beside it, held sideways). Our own layout. */
+
+:root {
+  color-scheme: dark;
+  --bg: #0f1013;
+  --key: rgb(255 255 255 / 0.1);
+  --key-edge: rgb(255 255 255 / 0.16);
+  --key-down: rgb(255 255 255 / 0.32);
+  --text: rgb(255 255 255 / 0.78);
+  --face: rgb(255 255 255 / 0.14);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html, body {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--bg);
+  color: var(--text);
+  font: 600 12px/1 system-ui, -apple-system, "Segoe UI", sans-serif;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+#screen {
+  position: relative;
+  display: flex;
+  flex: 1 1 auto;
+  min-height: 0;
+  align-items: center;
+  justify-content: center;
+}
+
+#video {
+  display: block;
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
+  background: #000;
+}
+
+/* ---- touch controls ---- */
+
+#pad {
+  flex: 0 0 auto;
+  padding: 8px 16px max(14px, env(safe-area-inset-bottom));
+}
+
+#pad[hidden] {
+  display: none;
+}
+
+.row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.shoulders {
+  display: flex;
+  justify-content: space-between;
+  margin-bottom: 10px;
+}
+
+body:not(.gba) .shoulders {
+  visibility: hidden;
+}
+
+.key {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--key-edge);
+  background: var(--key);
+  color: var(--text);
+  font: inherit;
+  padding: 0;
+  touch-action: none;
+}
+
+.key.down {
+  background: var(--key-down);
+}
+
+.shoulder {
+  width: 88px;
+  height: 34px;
+  border-radius: 10px 10px 16px 16px;
+}
+
+.small {
+  height: 26px;
+  padding: 0 12px;
+  border-radius: 13px;
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.middle {
+  display: flex;
+  justify-content: center;
+  gap: 14px;
+  margin-top: 8px;
+}
+
+.faces {
+  position: relative;
+  width: 136px;
+  height: 120px;
+  flex: 0 0 auto;
+}
+
+.face {
+  position: absolute;
+  width: 60px;
+  height: 60px;
+  border-radius: 50%;
+  background: var(--face);
+  font-size: 18px;
+}
+
+.face.a {
+  right: 0;
+  top: 8px;
+}
+
+.face.b {
+  left: 0;
+  bottom: 8px;
+}
+
+/* the d-pad is one surface: the direction comes from where the finger is on it, so sliding and diagonals work */
+.dpad {
+  position: relative;
+  width: 132px;
+  height: 132px;
+  flex: 0 0 auto;
+  touch-action: none;
+}
+
+.arm {
+  position: absolute;
+  border: 1px solid var(--key-edge);
+  background: var(--key);
+}
+
+.arm.up, .arm.down {
+  left: 44px;
+  width: 44px;
+  height: 48px;
+}
+
+.arm.left, .arm.right {
+  top: 44px;
+  width: 48px;
+  height: 44px;
+}
+
+.arm.up { top: 0; border-radius: 10px 10px 0 0; border-bottom: 0; }
+.arm.down { bottom: 0; border-radius: 0 0 10px 10px; border-top: 0; }
+.arm.left { left: 0; border-radius: 10px 0 0 10px; border-right: 0; }
+.arm.right { right: 0; border-radius: 0 10px 10px 0; border-left: 0; }
+
+.hub {
+  position: absolute;
+  left: 44px;
+  top: 44px;
+  width: 44px;
+  height: 44px;
+  background: var(--key);
+}
+
+.arm.down-on {
+  background: var(--key-down);
+}
+
+/* held sideways on a phone: the controls sit beside the screen instead of under it */
+@media (orientation: landscape) and (max-height: 540px) {
+  #pad {
+    position: absolute;
+    inset: 0;
+    padding: max(10px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) max(10px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
+    pointer-events: none;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+  }
+
+  #pad .key, #pad .dpad {
+    pointer-events: auto;
+    opacity: 0.85;
+  }
+
+  .shoulders {
+    margin: 0;
+  }
+
+  .row {
+    align-items: flex-end;
+  }
+
+  .middle {
+    position: absolute;
+    left: 50%;
+    bottom: max(10px, env(safe-area-inset-bottom));
+    transform: translateX(-50%);
+    margin: 0;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .key, .arm {
+    transition: background-color 60ms linear;
+  }
+}

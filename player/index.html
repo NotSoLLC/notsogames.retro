@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+  <meta name="robots" content="noindex">
+  <title>Retro player</title>
+  <link rel="stylesheet" href="player.css">
+</head>
+<!-- The Retro player (notsogames.retro, public: the cores are GPL-2.0 and MPL-2.0). Only ever opened in an iframe of
+     notsogames.com's Retro screen or the Discord Activity's, which talk to it with postMessage (player.js). -->
+<body>
+  <main id="screen">
+    <canvas id="video" aria-label="Game screen"></canvas>
+  </main>
+
+  <!-- the touch controls: shown on touch screens, or when the page asks for them -->
+  <div id="pad" hidden>
+    <div class="shoulders">
+      <button class="key shoulder" data-button="L" aria-label="L">L</button>
+      <button class="key shoulder" data-button="R" aria-label="R">R</button>
+    </div>
+    <div class="row">
+      <div id="dpad" class="dpad" aria-label="D-pad">
+        <span class="arm up"></span><span class="arm right"></span><span class="arm down"></span><span class="arm left"></span>
+        <span class="hub"></span>
+      </div>
+      <div class="faces">
+        <button class="key face b" data-button="B" aria-label="B">B</button>
+        <button class="key face a" data-button="A" aria-label="A">A</button>
+      </div>
+    </div>
+    <div class="middle">
+      <button class="key small" data-button="SELECT" aria-label="Select">Select</button>
+      <button class="key small" data-button="START" aria-label="Start">Start</button>
+    </div>
+  </div>
+
+  <script type="module" src="player.js"></script>
+</body>
+</html>

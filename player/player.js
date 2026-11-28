@@ -1,0 +1,570 @@
+// The Retro player: one game at a time in one of the cores (../fceumm.mjs, ../mgba.mjs), drawn on a canvas, played
+// with a keyboard, a gamepad or the touch controls. It only ever runs in an iframe of NotSoGames' Retro screen
+// (notsogames.com and the Discord Activity), on the same origin, and does what that page asks over postMessage. The
+// page keeps the games and saves; this page never stores, fetches or sends a game anywhere. A game's bytes arrive in a
+// message and go straight into the core.
+//
+// Messages, both ways: {protocol: 'nsg-retro', v: 1, type, id?, ...}. `id` pairs an answer with its request.
+//   page → player: load {system, rom, sram}, pause, resume, reset, state_save, state_load {data}, sram, settings
+//                  {volume, muted, touch}, unload
+//   player → page: ready, loaded {system, core, version, fps, saveRam}, state {data, frame}, state_loaded,
+//                  sram {data} (also unasked, once a battery save settles), audio {state}, menu (Escape: the page has
+//                  its own menu button), error {code, message}
+
+import { BUTTONS, RetroCore, stateHash } from '../core.js';
+
+
+const PROTOCOL = 'nsg-retro';
+const VERSION = 1;
+// the cores and test games sit one folder up (/retro/ on notsogames.com, /games/retro/ in the Activity)
+const BASE = new URL('../', import.meta.url);
+const CORES = Object.freeze({
+  nes: {core: 'fceumm', extension: 'nes'},
+  gba: {core: 'mgba', extension: 'gba'},
+});
+const KEYS = Object.freeze({
+  ArrowUp: 'UP', ArrowDown: 'DOWN', ArrowLeft: 'LEFT', ArrowRight: 'RIGHT',
+  KeyX: 'A', KeyZ: 'B', Enter: 'START', ShiftRight: 'SELECT', Backspace: 'SELECT', KeyA: 'L', KeyS: 'R',
+});
+// the standard gamepad mapping in Nintendo's layout: the bottom button is B, the right one A
+const PAD_BUTTONS = Object.freeze({
+  0: 'B', 1: 'A', 4: 'L', 5: 'R', 8: 'SELECT', 9: 'START', 12: 'UP', 13: 'DOWN', 14: 'LEFT', 15: 'RIGHT',
+});
+const STICK_THRESHOLD = 0.5;
+// frames caught up in one animation frame after a stall (a slow frame, a hidden tab), more are dropped
+const MAX_CATCH_UP = 3;
+// how often the battery save is looked at, and how long it stays the same before the page gets it
+const SRAM_CHECK_FRAMES = 30;
+const SRAM_SETTLE_MS = 1000;
+// the d-pad's middle, where a finger presses nothing (px)
+const DPAD_DEAD_ZONE = 12;
+
+
+const screen = document.getElementById('screen');
+const canvas = document.getElementById('video');
+const context = canvas.getContext('2d', {alpha: false});
+const pad = document.getElementById('pad');
+const dpad = document.getElementById('dpad');
+
+const modules = new Map();
+let game = null;
+let paused = true;
+let owed = 0;
+let last = 0;
+let image = null;
+const keysHeld = new Set();
+// pointer id → the buttons that finger is on
+const touches = new Map();
+let audio = null;
+let gain = null;
+let audioTime = 0;
+let settings = {volume: 1, muted: false, touch: 'auto'};
+
+
+// ---- talking to the page ----
+
+function post(message, transfer = []) {
+  window.parent.postMessage({protocol: PROTOCOL, v: VERSION, ...message}, window.location.origin, transfer);
+}
+
+window.addEventListener('message', (event) => {
+  if (event.source !== window.parent || event.origin !== window.location.origin) {
+    return;
+  }
+  const message = event.data;
+  if (!message || message.protocol !== PROTOCOL || message.v !== VERSION || typeof message.type !== 'string') {
+    return;
+  }
+  handle(message).catch((error) => {
+    post({type: 'error', id: message.id ?? null, code: error?.code ?? 'failed', message: String(error?.message ?? error)});
+  });
+});
+
+function failure(code, message) {
+  const error = new Error(message);
+  error.code = code;
+  return error;
+}
+
+async function handle(message) {
+  switch (message.type) {
+    case 'load':
+      return load(message);
+    case 'pause':
+      setPaused(true);
+      return undefined;
+    case 'resume':
+      setPaused(false);
+      return undefined;
+    case 'reset':
+      game?.core.reset();
+      return undefined;
+    case 'state_save': {
+      const core = requireGame().core;
+      const data = core.saveState();
+      const frame = core.frame();
+      const pixels = frame ? frame.data.slice() : null;
+      post({
+        type: 'state',
+        id: message.id,
+        data: data.buffer,
+        frame: pixels ? {width: frame.width, height: frame.height, data: pixels.buffer} : null,
+      }, pixels ? [data.buffer, pixels.buffer] : [data.buffer]);
+      return undefined;
+    }
+    case 'state_load':
+      if (!(message.data instanceof ArrayBuffer)) {
+        throw failure('bad_request', 'no state');
+      }
+      requireGame();
+      try {
+        game.core.loadState(new Uint8Array(message.data));
+      } catch {
+        throw failure('state', 'This save state doesn’t fit this game');
+      }
+      owed = 0;
+      post({type: 'state_loaded', id: message.id});
+      return undefined;
+    case 'sram':
+      postSaveRam(message.id ?? null, true);
+      return undefined;
+    case 'settings':
+      applySettings(message);
+      return undefined;
+    case 'unload':
+      if (game) {
+        postSaveRam(message.id ?? null, true);
+        game = null;
+      } else {
+        post({type: 'sram', id: message.id ?? null, data: null});
+      }
+      setPaused(true);
+      context.clearRect(0, 0, canvas.width, canvas.height);
+      return undefined;
+    default:
+      return undefined;
+  }
+}
+
+function requireGame() {
+  if (!game) {
+    throw failure('no_game', 'No game is loaded');
+  }
+  return game;
+}
+
+
+// ---- loading a game ----
+
+async function coreFor(name) {
+  let module = modules.get(name);
+  if (!module) {
+    module = import(new URL(`${name}.mjs`, BASE).href);
+    modules.set(name, module);
+    module.catch(() => modules.delete(name));
+  }
+  const create = (await module).default;
+  return RetroCore.load(create, {locateFile: (path) => new URL(path, BASE).href});
+}
+
+async function load(message) {
+  const entry = CORES[message.system];
+  if (!entry || !(message.rom instanceof ArrayBuffer)) {
+    throw failure('bad_request', 'Not a game this player runs');
+  }
+  setPaused(true);
+  game = null;
+
+  let core;
+  try {
+    // one core instance holds one game, so every game gets a fresh one
+    core = await coreFor(entry.core);
+  } catch (error) {
+    throw failure('core', `The emulator couldn’t start here: ${error?.message ?? error}`);
+  }
+  try {
+    core.loadGame(new Uint8Array(message.rom), entry.extension);
+  } catch {
+    throw failure('game', 'The emulator couldn’t load this game');
+  }
+  const saveRam = (message.sram instanceof ArrayBuffer) ? core.loadSaveRam(new Uint8Array(message.sram)) : false;
+  const current = core.saveRam();
+  game = {
+    core,
+    system: message.system,
+    frames: 0,
+    sramHash: current ? stateHash(current) : null,
+    sramDirty: false,
+    sramChangedAt: 0,
+  };
+  document.body.classList.toggle('gba', message.system === 'gba');
+  image = null;
+  startAudio();
+  layout();
+  owed = 0;
+  post({
+    type: 'loaded',
+    id: message.id,
+    system: message.system,
+    core: core.name,
+    version: core.version,
+    fps: core.fps,
+    // whether the game has battery-backed memory at all, and whether a save was put into it
+    hasSaveRam: current !== null,
+    saveRam,
+  });
+  setPaused(false);
+  window.focus();
+}
+
+function setPaused(value) {
+  paused = value;
+  if (value) {
+    keysHeld.clear();
+    touches.clear();
+    drawPad();
+    if (game?.sramDirty) {
+      postSaveRam(null, false);
+    }
+  }
+  last = performance.now();
+}
+
+
+// ---- battery saves ----
+
+function checkSaveRam(now) {
+  if (!game || game.sramHash === null) {
+    return;
+  }
+  if (++game.frames % SRAM_CHECK_FRAMES === 0) {
+    const bytes = game.core.saveRam();
+    const hash = bytes ? stateHash(bytes) : null;
+    if (hash !== game.sramHash) {
+      game.sramHash = hash;
+      game.sramDirty = true;
+      game.sramChangedAt = now;
+    }
+  }
+  if (game.sramDirty && now - game.sramChangedAt >= SRAM_SETTLE_MS) {
+    postSaveRam(null, false);
+  }
+}
+
+// the battery save to the page: asked for (`id`, always answered) or settled (only when it changed)
+function postSaveRam(id, always) {
+  if (!game) {
+    if (always) {
+      post({type: 'sram', id, data: null});
+    }
+    return;
+  }
+  if (!always && !game.sramDirty) {
+    return;
+  }
+  const bytes = game.core.saveRam();
+  game.sramDirty = false;
+  if (bytes) {
+    game.sramHash = stateHash(bytes);
+    post({type: 'sram', id, system: game.system, data: bytes.buffer}, [bytes.buffer]);
+  } else {
+    post({type: 'sram', id, data: null});
+  }
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden' && game?.sramDirty) {
+    postSaveRam(null, false);
+  }
+});
+window.addEventListener('pagehide', () => {
+  if (game?.sramDirty) {
+    postSaveRam(null, false);
+  }
+});
+
+
+// ---- running and drawing ----
+
+function step(now) {
+  requestAnimationFrame(step);
+  if (!game || paused) {
+    last = now;
+    return;
+  }
+  const core = game.core;
+  owed = Math.min(owed + (now - last) / (1000 / core.fps), MAX_CATCH_UP);
+  last = now;
+  let ran = false;
+  while (owed >= 1) {
+    core.setInput(0, inputMask());
+    core.runFrame(true, true);
+    queueAudio(core.audio(), core.sampleRate);
+    checkSaveRam(now);
+    owed -= 1;
+    ran = true;
+  }
+  if (ran) {
+    draw(core);
+  }
+}
+requestAnimationFrame(step);
+
+function draw(core) {
+  const frame = core.frame();
+  if (!frame) {
+    return;
+  }
+  if (!image || image.width !== frame.width || image.height !== frame.height) {
+    canvas.width = frame.width;
+    canvas.height = frame.height;
+    image = new ImageData(frame.width, frame.height);
+    layout();
+  }
+  image.data.set(frame.data);
+  context.putImageData(image, 0, 0);
+}
+
+// the biggest size that's a whole number of device pixels per game pixel, or the biggest that fits when even one
+// isn't (a small frame). The core's aspect ratio is kept (the NES's pixels are a little wider than tall)
+function layout() {
+  const width = canvas.width || 256;
+  const height = canvas.height || 240;
+  const aspect = (game?.core.aspect > 0) ? game.core.aspect : width / height;
+  const availableWidth = screen.clientWidth;
+  const availableHeight = screen.clientHeight;
+  if (!availableWidth || !availableHeight) {
+    return;
+  }
+  const ratio = window.devicePixelRatio || 1;
+  const steps = Math.floor(Math.min(availableHeight * ratio / height, availableWidth * ratio / (height * aspect)));
+  let cssHeight;
+  if (steps >= 1) {
+    cssHeight = height * steps / ratio;
+  } else {
+    cssHeight = Math.min(availableHeight, availableWidth / aspect);
+  }
+  canvas.style.height = `${cssHeight}px`;
+  canvas.style.width = `${cssHeight * aspect}px`;
+}
+new ResizeObserver(layout).observe(screen);
+
+
+// ---- sound ----
+
+function startAudio() {
+  if (audio) {
+    return;
+  }
+  try {
+    audio = new AudioContext({latencyHint: 'interactive'});
+    gain = audio.createGain();
+    gain.connect(audio.destination);
+    applyVolume();
+    audio.addEventListener('statechange', () => post({type: 'audio', state: audio.state}));
+    post({type: 'audio', state: audio.state});
+  } catch {
+    audio = null;
+  }
+}
+
+// browsers that don't allow sound before a tap or key press get it on the first one inside this page
+function resumeAudio() {
+  if (audio && audio.state !== 'running') {
+    audio.resume().catch(() => undefined);
+  }
+}
+window.addEventListener('pointerdown', resumeAudio, {capture: true});
+window.addEventListener('keydown', resumeAudio, {capture: true});
+
+function applyVolume() {
+  if (gain) {
+    gain.gain.value = settings.muted ? 0 : Math.max(0, Math.min(1, settings.volume));
+  }
+}
+
+function queueAudio(samples, sampleRate) {
+  if (!audio || audio.state !== 'running' || samples.length === 0) {
+    return;
+  }
+  const frames = samples.length / 2;
+  const buffer = audio.createBuffer(2, frames, sampleRate);
+  const left = buffer.getChannelData(0);
+  const right = buffer.getChannelData(1);
+  for (let i = 0; i < frames; i++) {
+    left[i] = samples[i * 2] / 32768;
+    right[i] = samples[i * 2 + 1] / 32768;
+  }
+  const source = audio.createBufferSource();
+  source.buffer = buffer;
+  source.connect(gain);
+  const now = audio.currentTime;
+  // ~60 ms queued; further ahead or behind than 200 ms means it fell out of step, start over
+  if (audioTime < now || audioTime > now + 0.2) {
+    audioTime = now + 0.06;
+  }
+  source.start(audioTime);
+  audioTime += buffer.duration;
+}
+
+
+// ---- settings from the page ----
+
+const coarse = window.matchMedia('(pointer: coarse)');
+
+function applySettings(message) {
+  settings = {
+    volume: (typeof message.volume === 'number') ? message.volume : settings.volume,
+    muted: (typeof message.muted === 'boolean') ? message.muted : settings.muted,
+    touch: (['auto', 'on', 'off'].includes(message.touch)) ? message.touch : settings.touch,
+  };
+  applyVolume();
+  applyTouch();
+}
+
+function applyTouch() {
+  const show = (settings.touch === 'on') || (settings.touch === 'auto' && coarse.matches);
+  pad.hidden = !show;
+  layout();
+}
+coarse.addEventListener('change', applyTouch);
+applyTouch();
+
+
+// ---- input ----
+
+function inputMask() {
+  let mask = 0;
+  for (const button of keysHeld) {
+    mask |= 1 << BUTTONS[button];
+  }
+  for (const buttons of touches.values()) {
+    for (const button of buttons) {
+      mask |= 1 << BUTTONS[button];
+    }
+  }
+  try {
+    for (const gamepad of navigator.getGamepads?.() ?? []) {
+      if (!gamepad) {
+        continue;
+      }
+      for (const [ index, button ] of Object.entries(PAD_BUTTONS)) {
+        if (gamepad.buttons[Number(index)]?.pressed) {
+          mask |= 1 << BUTTONS[button];
+        }
+      }
+      const [ x = 0, y = 0 ] = gamepad.axes;
+      if (x <= -STICK_THRESHOLD) mask |= 1 << BUTTONS.LEFT;
+      if (x >= STICK_THRESHOLD) mask |= 1 << BUTTONS.RIGHT;
+      if (y <= -STICK_THRESHOLD) mask |= 1 << BUTTONS.UP;
+      if (y >= STICK_THRESHOLD) mask |= 1 << BUTTONS.DOWN;
+    }
+  } catch {
+    // the frame doesn't allow gamepads here
+  }
+  return mask;
+}
+
+window.addEventListener('keydown', (event) => {
+  if (event.code === 'Escape') {
+    event.preventDefault();
+    post({type: 'menu'});
+    return;
+  }
+  const button = KEYS[event.code];
+  if (!button || event.ctrlKey || event.metaKey || event.altKey) {
+    return;
+  }
+  event.preventDefault();
+  if (!paused) {
+    keysHeld.add(button);
+  }
+});
+window.addEventListener('keyup', (event) => {
+  const button = KEYS[event.code];
+  if (button) {
+    event.preventDefault();
+    keysHeld.delete(button);
+  }
+});
+window.addEventListener('blur', () => keysHeld.clear());
+
+// what a finger at (x, y) presses: the d-pad by direction from its middle (diagonals included), a key by being on it
+function buttonsAt(x, y) {
+  const box = dpad.getBoundingClientRect();
+  // a little past the d-pad's edge still counts, a thumb that slid off keeps its direction
+  const slack = 24;
+  if (x >= box.left - slack && x <= box.right + slack && y >= box.top - slack && y <= box.bottom + slack) {
+    const dx = x - (box.left + box.width / 2);
+    const dy = y - (box.top + box.height / 2);
+    if (Math.hypot(dx, dy) < DPAD_DEAD_ZONE) {
+      return [];
+    }
+    // eight slices of 45°, starting at right and going clockwise (y points down)
+    const slice = Math.round(Math.atan2(dy, dx) / (Math.PI / 4));
+    return [
+      ['RIGHT'], ['RIGHT', 'DOWN'], ['DOWN'], ['DOWN', 'LEFT'], ['LEFT'],
+      ['LEFT', 'UP'], ['UP'], ['UP', 'RIGHT'], ['RIGHT'],
+    ][(slice + 8) % 8] ?? [];
+  }
+  const target = document.elementFromPoint(x, y)?.closest('[data-button]');
+  return (target && pad.contains(target)) ? [target.dataset.button] : [];
+}
+
+function onPointer(event) {
+  if (event.pointerType === 'mouse' && event.buttons === 0 && event.type !== 'pointerdown') {
+    return;
+  }
+  event.preventDefault();
+  if (event.type === 'pointerdown') {
+    try {
+      // moves keep coming here when the finger slides off the pad
+      pad.setPointerCapture(event.pointerId);
+    } catch {
+      // a pointer the browser no longer tracks: the press still counts
+    }
+  }
+  touches.set(event.pointerId, paused ? [] : buttonsAt(event.clientX, event.clientY));
+  drawPad();
+}
+
+function onPointerEnd(event) {
+  touches.delete(event.pointerId);
+  drawPad();
+}
+
+pad.addEventListener('pointerdown', onPointer);
+pad.addEventListener('pointermove', onPointer);
+pad.addEventListener('pointerup', onPointerEnd);
+pad.addEventListener('pointercancel', onPointerEnd);
+pad.addEventListener('lostpointercapture', onPointerEnd);
+pad.addEventListener('contextmenu', (event) => event.preventDefault());
+
+function drawPad() {
+  const held = new Set();
+  for (const buttons of touches.values()) {
+    for (const button of buttons) {
+      held.add(button);
+    }
+  }
+  for (const key of pad.querySelectorAll('[data-button]')) {
+    key.classList.toggle('down', held.has(key.dataset.button));
+  }
+  for (const [ arm, button ] of [['up', 'UP'], ['down', 'DOWN'], ['left', 'LEFT'], ['right', 'RIGHT']]) {
+    dpad.querySelector(`.arm.${arm}`).classList.toggle('down-on', held.has(button));
+  }
+}
+
+
+
+// ---- start ----
+
+if (window.parent === window) {
+  // opened on its own: there's no page to load a game from
+  const note = document.createElement('p');
+  note.textContent = 'This is NotSoGames’ Retro player. Open Retro on notsogames.com to play.';
+  note.style.cssText = 'padding:24px;text-align:center;font-weight:500;line-height:1.5';
+  screen.replaceChildren(note);
+} else {
+  post({type: 'ready', systems: Object.keys(CORES)});
+}

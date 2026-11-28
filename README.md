@@ -15,6 +15,10 @@ the core is told its system and save directories are empty (no BIOS is ever foun
   without video/audio), RGBA frame, audio, save states, SRAM.
 - `player/core.js` — `RetroCore` around a built core (browser and node), `detectSystem` (from the header, never the
   file name), `sha1Hex`, `stateHash`.
+- `player/index.html`, `player.js`, `player.css` — the Retro player page (phase 1): one game in a core, canvas with
+  whole-pixel scaling, sound, keyboard / gamepad / touch controls, save states and battery saves. It only runs in an
+  iframe of NotSoGames' Retro screen and does what that page asks over `postMessage` (protocol in player.js's
+  header); the page keeps the games and saves. `./build.sh player` copies it without rebuilding the cores.
 - `roms/` — our own test games: `nes/probe.s` (ca65) and `gba/` (C + crt0, no logo bitmap). MIT, ours.
 - `test/netplay.mjs` — determinism, rollback, "no game bytes in a state", speed.
 - `Dockerfile`, `link.sh`, `build.sh` — the build (emsdk 6.0.13, cores pinned by commit).

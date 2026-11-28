@@ -130,6 +130,19 @@ export class RetroCore {
     const pointer = m._nr_save_ram_ptr();
     return (size && pointer) ? m.HEAPU8.slice(pointer, pointer + size) : null;
   }
+
+  // a battery save back into the game's memory, right after loadGame (before the first frame). A save of another size
+  // fills what fits: a game's save memory has one size, a file from elsewhere may be padded. False without save memory
+  loadSaveRam(bytes) {
+    const m = this.module;
+    const size = m._nr_save_ram_size();
+    const pointer = m._nr_save_ram_ptr();
+    if (!size || !pointer || !bytes || bytes.length === 0) {
+      return false;
+    }
+    m.HEAPU8.set(bytes.subarray(0, Math.min(size, bytes.length)), pointer);
+    return true;
+  }
 }
 
 // FNV-1a over a save state, the desync check's cheap hash
