@@ -4,11 +4,15 @@
 //     back and re-simulated when they differ), and must end in the same state as the one that knew them all along
 //  3. save state contents: a state must not contain the game's bytes (relayed states must never carry the ROM)
 //  4. speed: frames per second with output, without (re-simulation), and the cost of a save + load
+// then the room engine (player/netplay.js), several of them over a fake link with latency, jitter and drops:
+//  5. two and three players (and a watcher joining mid-game, a player leaving mid-game, a forced desync) all end on
+//     the hash a straight run of the same confirmed inputs ends on
 import {readFileSync} from 'node:fs';
 import {dirname, join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 
 import {RetroCore, detectSystem, stateHash} from '../player/core.js';
+import {Netplay} from '../player/netplay.js';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const dist = join(root, 'dist');
@@ -174,6 +178,230 @@ for (const file of ['probe.nes', 'probe.gb', 'probe.sfc', 'probe.gba']) {
   console.log(`     speed: ${(1200 / full * 1000).toFixed(0)} fps with output, ${(1200 / bare * 1000).toFixed(0)} fps re-simulating, `
     + `save+load ${(saveLoad / 600).toFixed(3)} ms (${state.length} bytes)`);
 }
+
+// ---- 5. the room engine over a fake link ----
+
+function randomFrom(seed) {
+  let state = seed >>> 0;
+  return () => {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    return state / 4294967296;
+  };
+}
+
+// one room: players (and watchers) each with their own engine and core, ticking on their own slightly different
+// clocks. Uplink (player → api) loses `drop` of the batches and takes `up` ms; the relay keeps each port's newest
+// frame like the api's Lua script does and fans out with `down` ms each, jittered, so messages overtake each other.
+// States and state requests take the same two hops. Inputs the players scheduled are logged as they're sent, which
+// is what a straight run replays
+async function room(label, {
+  file, players, frames, seed = 1, up = [15, 50], down = [15, 50], drop = 0.1, drift = [0, 0.004, -0.003, 0.002],
+  watchAt = null, leave = null, corrupt = null, outage = null,
+}) {
+  const game = new Uint8Array(readFileSync(join(dist, file)));
+  const {core: name, extension} = detectSystem(game);
+  const random = randomFrom(seed);
+  const between = ([ low, high ]) => low + random() * (high - low);
+  let now = 0;
+  const events = [];
+  let order = 0;
+  const at = (time, run) => {
+    const event = {time, order: order++, run};
+    let index = events.length;
+    while (index > 0 && (events[index - 1].time > time || (events[index - 1].time === time && events[index - 1].order > event.order))) {
+      index--;
+    }
+    events.splice(index, 0, event);
+  };
+  const log = Array.from({length: 4}, () => new Map());
+  const relayLast = [-1, -1, -1, -1];
+  const relayClosed = {};
+  const members = new Map();
+  let conflicts = 0;
+  let gameBytes = 0;
+  let states = 0;
+  const frameMs = 1000 / 60.0988;
+
+  const fanOut = (fromId, deliver) => {
+    for (const member of members.values()) {
+      if (member.id !== fromId && member.alive) {
+        at(now + between(down), () => member.alive && deliver(member));
+      }
+    }
+  };
+  async function enter(id, port, joining) {
+    const core = await newCore(name, game, extension);
+    const member = {id, port, core, alive: true, hashAtEnd: null, ticks: 0};
+    const script = inputScript(seed * 31 + id, 200000);
+    member.engine = new Netplay({
+      core, hash: stateHash, ports: players, local: port, host: 0, delay: 2, closed: {...relayClosed}, join: joining,
+      frameMs, now: () => now,
+      send: (batch) => {
+        batch.inputs.forEach((mask, i) => {
+          const frame = batch.f + i;
+          if (log[port].has(frame) && log[port].get(frame) !== mask) {
+            conflicts++;
+          }
+          log[port].set(frame, mask);
+        });
+        if (random() < drop || (outage && outage.id === id && now >= outage.from && now < outage.to)) {
+          return;
+        }
+        const copy = structuredClone(batch);
+        at(now + between(up), () => {
+          if (port in relayClosed) {
+            return;
+          }
+          relayLast[port] = Math.max(relayLast[port], copy.f + copy.inputs.length - 1);
+          fanOut(id, (other) => other.engine.receiveInput({port, ...structuredClone(copy)}));
+        });
+      },
+      wantState: () => at(now + between(up), () => {
+        const host = [...members.values()].find((other) => other.port === 0 && other.alive);
+        at(now + between(down), () => host.engine.stateWanted(id));
+      }),
+      stateOut: ({to, f, data, pending}) => {
+        states++;
+        if (containsGame(data, game)) {
+          gameBytes++;
+        }
+        at(now + between(up) + between(down), () => members.get(to)?.engine.loadState({f, data, pending}));
+      },
+    });
+    members.set(id, member);
+    const period = frameMs * (1 + (drift[id % drift.length] ?? 0));
+    const tick = () => {
+      if (!member.alive) {
+        return;
+      }
+      member.engine.tick(script[member.ticks++]);
+      const status = member.engine.status();
+      if (status.stalled && status.waiting.length > 0) {
+        member.waitedFor = new Set([...(member.waitedFor ?? []), ...status.waiting]);
+      }
+      if (member.hashAtEnd === null && member.engine.hashes.has(frames)) {
+        member.hashAtEnd = member.engine.hashes.get(frames);
+      }
+      at(now + period, tick);
+    };
+    at(now + random() * 40, tick);
+    return member;
+  }
+
+  for (let port = 0; port < players; port++) {
+    await enter(port, port, false);
+  }
+  if (watchAt !== null) {
+    at(watchAt, () => enter(100, null, true));
+  }
+  if (leave !== null) {
+    at(leave.at, () => {
+      const member = members.get(leave.port);
+      member.alive = false;
+      // the api sees them go (the room's leave) and closes the port at its newest relayed frame
+      at(now + between(up), () => {
+        const after = relayLast[leave.port];
+        relayClosed[leave.port] = after;
+        fanOut(leave.port, (other) => other.engine.close(leave.port, after));
+      });
+    });
+  }
+  let corrupted = false;
+  if (corrupt !== null) {
+    at(corrupt.at, () => {
+      // flip a byte of the game's RAM nobody writes (NES $0300, in FCEUmm's "RAM" section) in the live state and every
+      // saved one, so going back can't undo it: a lasting desync
+      const member = members.get(corrupt.id);
+      const live = member.core.saveState();
+      const ram = Buffer.from(live).indexOf(Buffer.from([0x52, 0x41, 0x4D, 0, 0, 8, 0, 0])) + 8;
+      const index = ram + 0x300;
+      live[index] ^= 0xFF;
+      member.core.loadState(live);
+      for (const state of member.engine.states.values()) {
+        state[index] ^= 0xFF;
+      }
+      corrupted = true;
+    });
+  }
+
+  const started = performance.now();
+  const done = () => [...members.values()].every((member) => !member.alive || member.hashAtEnd !== null)
+    && (watchAt === null || members.has(100));
+  while (events.length > 0 && !done() && now < 120000) {
+    const event = events.shift();
+    now = event.time;
+    // a watcher's join awaits its core: let it finish before the next event
+    await event.run();
+  }
+  const took = performance.now() - started;
+
+  // the straight run: every port's logged inputs (0 after a closed port's last frame), no rollback, no prediction
+  const reference = await newCore(name, game, extension);
+  let missing = 0;
+  for (let frame = 0; frame < frames; frame++) {
+    for (let port = 0; port < 4; port++) {
+      let mask = 0;
+      if (port < players && !(port in relayClosed && frame > relayClosed[port])) {
+        if (!log[port].has(frame)) {
+          missing++;
+        }
+        mask = log[port].get(frame) ?? 0;
+      }
+      reference.setInput(port, mask);
+    }
+    reference.runFrame(false, false);
+  }
+  const expected = stateHash(reference.saveState());
+  const ends = [...members.values()].filter((member) => member.hashAtEnd !== null);
+  const alive = [...members.values()].filter((member) => member.alive);
+  const same = alive.every((member) => member.hashAtEnd === expected) && ends.every((member) => member.hashAtEnd === expected);
+  const describe = (member) => {
+    const {stats} = member.engine;
+    const who = (member.port === null) ? 'watcher' : `P${member.port + 1}`;
+    return `${who}${member.alive ? '' : ' (left)'}: ${stats.rollbacks} rollbacks/${stats.resimulated} re-run, delay ${member.engine.delay}, `
+      + `ping ${member.engine.status().ping ?? '-'} ms, skipped ${stats.skipped}, caught up ${stats.caughtUp}, desyncs ${member.engine.desyncs}, `
+      + `resyncs ${stats.resyncs}`;
+  };
+  check(`${label}: every engine ends on the straight run's hash at frame ${frames}`, same && missing === 0 && conflicts === 0,
+    `${expected}, ${(took / 1000).toFixed(1)} s, ${(now / 1000).toFixed(1)} s simulated${missing ? `, ${missing} inputs missing` : ''}`
+    + `${conflicts ? `, ${conflicts} conflicting resends` : ''}`);
+  for (const member of members.values()) {
+    console.log(`     ${describe(member)}${member.hashAtEnd !== expected && member.alive ? `  ENDED ON ${member.hashAtEnd}` : ''}`);
+  }
+  const heads = alive.filter((member) => member.port !== null).map((member) => member.engine.frame);
+  console.log(`     players' frames at the end: ${heads.join(', ')}`);
+  if (states > 0) {
+    check(`${label}: relayed states hold no game bytes`, gameBytes === 0, `${states} states`);
+  }
+  if (watchAt !== null) {
+    const watcher = members.get(100);
+    check(`${label}: the watcher joined from the host's state`, watcher?.engine.stats.resyncs >= 1 && watcher.hashAtEnd === expected);
+  }
+  if (leave !== null) {
+    check(`${label}: P${leave.port + 1} left, their port reads 0 after frame ${relayClosed[leave.port]}`,
+      alive.every((member) => member.engine.closed.get(leave.port) === relayClosed[leave.port]));
+  }
+  if (outage !== null) {
+    const waited = [...members.values()].filter((member) => member.id !== outage.id && member.waitedFor?.has(outage.id));
+    check(`${label}: the others waited for P${outage.id + 1} while its link was down`, waited.length === players - 1);
+  }
+  if (corrupt !== null) {
+    const member = members.get(corrupt.id);
+    check(`${label}: the desync was seen and fixed from the host's state`,
+      corrupted && member.engine.desyncs >= 1 && member.engine.stats.resyncs >= 1 && member.hashAtEnd === expected);
+  }
+}
+
+await room('nes, 2 players', {file: 'probe.nes', players: 2, frames: 1200});
+await room('nes, 2 players, slow link', {file: 'probe.nes', players: 2, frames: 1200, seed: 2, up: [40, 110], down: [40, 110], drop: 0.2});
+await room('nes, 3 players + a watcher, P2 leaves', {
+  file: 'probe.nes', players: 3, frames: 1500, seed: 3, watchAt: 6000, leave: {port: 1, at: 9000},
+});
+await room('nes, 4 players, P4 cut off for 1.5 s', {
+  file: 'probe.nes', players: 4, frames: 1200, seed: 6, outage: {id: 3, from: 6000, to: 7500},
+});
+await room('nes, 2 players, forced desync', {file: 'probe.nes', players: 2, frames: 1200, seed: 4, corrupt: {id: 1, at: 5000}});
+await room('gba, 2 players', {file: 'probe.gba', players: 2, frames: 600, seed: 5});
 
 console.log(failures ? `${failures} failed` : 'all passed');
 process.exit(failures ? 1 : 0);

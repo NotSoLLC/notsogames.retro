@@ -19,12 +19,16 @@ the core is told its system and save directories are empty (no BIOS is ever foun
   file name), `sha1Hex`, `stateHash`.
 - `player/index.html`, `player.js`, `player.css` — the Retro player page (phase 1): one game in a core, canvas with
   whole-pixel scaling, sound, keyboard / gamepad / touch controls, save states and battery saves. It only runs in an
-  iframe of NotSoGames' Retro screen and does what that page asks over `postMessage` (protocol in player.js's
-  header); the page keeps the games and saves. `./build.sh player` copies it without rebuilding the cores.
+  iframe of NotSoGames' Retro screen and does what that page asks over `postMessage` (protocol `nsg-retro` v2 in
+  player.js's header); the page keeps the games and saves. `./build.sh player` copies it without rebuilding the cores.
+- `player/netplay.js` — the rollback engine for room games (phase 2, `retro-netplay.md` at the workspace root). Pure
+  (no DOM, no socket, no clock of its own): player.js ticks it once per frame and moves its messages to and from the
+  page, the test harness drives several over a fake link. See "Netplay" below.
 - `roms/` — our own test games: `nes/probe.s` (ca65), `snes/probe.s` (ca65 in 65816 mode), `gb/make_probe.py` (a
   small assembler in Python, Debian has no Game Boy one) and `gba/` (C + crt0). No Nintendo logo bitmap in any of
   them. MIT, ours.
-- `test/netplay.mjs` — determinism, rollback, "no game bytes in a state", speed.
+- `test/netplay.mjs` — per core: determinism, rollback, "no game bytes in a state", speed. Then the room engine:
+  two to four engines (and a watcher) over a fake link with latency, jitter and drops, checked against a straight run.
 - `Dockerfile`, `link.sh`, `build.sh` — the build (emsdk 6.0.13, cores pinned by commit).
 
 ## Build and test
@@ -41,17 +45,19 @@ through the dev app's `/` → tunnel mapping). It reports to `activity-test/retr
 
 | Core | Source | Commit | Licence |
 |---|---|---|---|
-| FCEUmm (NES) | github.com/libretro/libretro-fceumm | `fb919fb6fa881aaa6279b765d480220579e5c606` | GPL-2.0 |
+| FCEUmm (NES) | github.com/libretro/libretro-fceumm | `fb919fb6fa881aaa6279b765d480220579e5c606` | GPL-2.0-or-later |
 | mGBA (GBA, GB/GBC) | github.com/libretro/mgba | `7a12d6d4b9acb14c0ae62c9166b6a2f3d08007f6` | MPL-2.0 |
-| Beetle Supafaust (SNES) | github.com/libretro/supafaust | `642d1d1b6684aa7e306a02a89885f3f5456a5157` | GPL-2.0 |
+| Beetle Supafaust (SNES) | github.com/libretro/supafaust | `642d1d1b6684aa7e306a02a89885f3f5456a5157` | GPL-2.0-or-later |
 
 Supafaust is Mednafen's snes_faust: built for low-end ARM, with DSP-1/2, CX4, SuperFX, SA-1, S-DD1 and MSU1, no BIOS
 files. bsnes and Mesen-S were the plan's picks; bsnes runs on libco coroutines, which don't build to wasm without
 Asyncify, and Mesen-S is heavier. One change to its source, in the Dockerfile: `retro_load_game` forced the
 multithreaded PPU renderer whatever the option said, that line is deleted so the shim's `st` counts.
 
-Each core's licence text is copied next to its build (`dist/<core>.LICENSE.txt`). Our own files (shim, player, test
-games, scripts) are separate works linked with the cores; the published player must offer the cores' source.
+Each core's licence text is copied next to its build (`dist/<core>.LICENSE.txt`). "Or later" is from the source files'
+own notices at the pinned commits (checked 2026-11-29). Our own files (shim, player, test games, scripts) are MIT
+(`LICENSE`); a built core is the core plus the shim and goes out under the core's licence, with this repo as its
+source.
 
 ## What the shim does that a plain frontend wouldn't (netplay needs all of it)
 
@@ -64,6 +70,34 @@ games, scripts) are separate works linked with the cores; the published player m
   saving a state changes how the next frames run (one extra save diverged by frame 59). With the flag, every frame
   starts from a freshly saved and loaded state, so every frame takes the same path. ~0.1 ms a frame for mGBA,
   ~0.03 ms for Supafaust.
+
+## Netplay (room games, protocol v2)
+
+The page joins a room over its socket and only moves messages; the player runs the room. Protocol `nsg-retro` v2 (no
+v1: the page and the player ship together), on top of v1's messages:
+
+- page → player: `netplay_start {ports, local: port | null, host: port | null, delay, closed: {port: after}, join}`
+  after `load` (a new game starts from the loaded game's power-on; a watcher with `join` waits for a state),
+  `netplay_input {port, f, inputs, ack, hash?}`, `netplay_closed {port, after}`, `netplay_host {host}`,
+  `netplay_state {f, data, pending}`, `netplay_state_wanted {to}`, `netplay_stop`.
+- player → page: `netplay_send {f, inputs, ack, hash?}`, `netplay_want_state {}`, `netplay_state_out {to, f, data,
+  pending}`, `netplay_status {frame, confirmed, stalled, waiting, ping, desyncs}` about twice a second.
+- `data` is base64 both ways (the socket's form). `ports` is how many ports the round uses (its players, 0..n-1).
+- In a room the game never pauses: `pause`/`resume` take the player's buttons off and back (the page's menu), `reset`
+  and save states are refused (`room`), and the room game's battery save never reaches the page.
+
+The engine (`netplay.js`): a player plays its own port `delay` frames ahead (2, then half the measured round trip in
+frames, up to 6), guesses the others as their last known buttons, saves a state every frame and, when a batch
+disagrees with a guess, loads the state at the first wrong frame and re-runs up to now without video or audio. It
+waits ("Waiting for P<n>") when a port is more than 10 frames behind. Batches go out every 3 frames with every input
+not yet acked by all the others (≤ 16), so a lost message costs nothing; when it's more than 2 frames ahead of the
+slowest player it skips one tick in 20. Every 60 confirmed frames it hashes the state; a player whose hash differs
+from the host's asks for the host's newest confirmed state (at most once per 5 s), which also lets a watcher join a
+game under way. Watchers run confirmed frames only, a few behind. A closed port reads 0 after its last frame.
+
+NES ports 2 and 3 are the Four Score's: the shim sets FCEUmm's ports 3–5 to "auto", so a game in FCEUmm's Four Score
+or Famicom 4-player list reads them, and any other game keeps reading two pads (FCEUmm turns the Four Score on only
+for those, by CRC).
 
 ## Results (2026-11-27, SNES and GB 2026-11-28; this Mac, test games only)
 

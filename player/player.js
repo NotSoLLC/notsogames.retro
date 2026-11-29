@@ -4,19 +4,32 @@
 // page keeps the games and saves; this page never stores, fetches or sends a game anywhere. A game's bytes arrive in a
 // message and go straight into the core.
 //
-// Messages, both ways: {protocol: 'nsg-retro', v: 1, type, id?, ...}. `id` pairs an answer with its request.
+// Messages, both ways: {protocol: 'nsg-retro', v: 2, type, id?, ...}. `id` pairs an answer with its request.
 //   page → player: load {system, rom, sram}, pause, resume, reset, state_save, state_load {data}, sram, settings
 //                  {volume, muted, touch, keys: {button: [KeyboardEvent.code]}}, unload
 //   player → page: ready, loaded {system, core, version, fps, saveRam}, state {data, frame}, state_loaded,
 //                  sram {data} (also unasked, once a battery save settles), audio {state}, menu (Escape, or a
 //                  gamepad's Select + Start held together for MENU_HOLD_MS: the page has its own menu button),
 //                  error {code, message}
+// A room game (retro-netplay.md at the workspace root; the rollback engine is netplay.js, this page only drives it):
+//   page → player: netplay_start {ports, local: port | null, host: port | null, delay, closed: {port: after}, join}
+//                  after load (power-on from the loaded game, or with `join` a watcher waits for netplay_state),
+//                  netplay_input {port, f, inputs, ack, hash?} (a remote batch as the socket brought it),
+//                  netplay_closed {port, after}, netplay_host {host} (the room's host changed), netplay_state {f, data,
+//                  pending}, netplay_state_wanted {to}, netplay_stop
+//   player → page: netplay_send {f, inputs, ack, hash?} (→ game_retro_input), netplay_want_state {} (→
+//                  game_retro_want_state), netplay_state_out {to, f, data, pending} (→ game_retro_state),
+//                  netplay_status {frame, confirmed, stalled, waiting: [port...], ping, desyncs} about twice a second
+//   States go both ways as base64 (`data`, the socket's form). A room game never pauses: pause and resume only take
+//   this player's buttons off and give them back, reset and save states are refused (`room`), and its battery save
+//   never reaches the page (rooms start from empty SRAM; a room's progress isn't the viewer's own save)
 
 import { BUTTONS, RetroCore, stateHash } from '../core.js';
+import { Netplay } from './netplay.js';
 
 
 const PROTOCOL = 'nsg-retro';
-const VERSION = 1;
+const VERSION = 2;
 // the cores and test games sit one folder up (/retro/ on notsogames.com, /games/retro/ in the Activity)
 const BASE = new URL('../', import.meta.url);
 const CORES = Object.freeze({
@@ -55,6 +68,8 @@ const SRAM_CHECK_FRAMES = 30;
 const SRAM_SETTLE_MS = 1000;
 // the d-pad's middle, where a finger presses nothing (px)
 const DPAD_DEAD_ZONE = 12;
+// how often a room game's netplay_status goes to the page
+const STATUS_MS = 500;
 
 
 const screen = document.getElementById('screen');
@@ -65,6 +80,8 @@ const dpad = document.getElementById('dpad');
 
 const modules = new Map();
 let game = null;
+// the room game being played: {engine, muted, statusAt}
+let room = null;
 let paused = true;
 let owed = 0;
 let last = 0;
@@ -112,15 +129,25 @@ async function handle(message) {
     case 'load':
       return load(message);
     case 'pause':
-      setPaused(true);
+      if (room) {
+        setMuted(true);
+      } else {
+        setPaused(true);
+      }
       return undefined;
     case 'resume':
-      setPaused(false);
+      if (room) {
+        setMuted(false);
+      } else {
+        setPaused(false);
+      }
       return undefined;
     case 'reset':
+      notInRoom();
       game?.core.reset();
       return undefined;
     case 'state_save': {
+      notInRoom();
       const core = requireGame().core;
       const data = core.saveState();
       const frame = core.frame();
@@ -134,6 +161,7 @@ async function handle(message) {
       return undefined;
     }
     case 'state_load':
+      notInRoom();
       if (!(message.data instanceof ArrayBuffer)) {
         throw failure('bad_request', 'no state');
       }
@@ -153,6 +181,7 @@ async function handle(message) {
       applySettings(message);
       return undefined;
     case 'unload':
+      room = null;
       if (game) {
         postSaveRam(message.id ?? null, true);
         game = null;
@@ -162,8 +191,47 @@ async function handle(message) {
       setPaused(true);
       context.clearRect(0, 0, canvas.width, canvas.height);
       return undefined;
+    case 'netplay_start':
+      startRoom(message);
+      return undefined;
+    case 'netplay_input':
+      room?.engine.receiveInput(message);
+      return undefined;
+    case 'netplay_closed':
+      room?.engine.close(message.port, message.after);
+      return undefined;
+    case 'netplay_host':
+      room?.engine.setHost(message.host);
+      return undefined;
+    case 'netplay_state':
+      if (room) {
+        if (typeof message.data !== 'string') {
+          throw failure('bad_request', 'no state');
+        }
+        try {
+          room.engine.loadState({f: message.f, data: fromBase64(message.data), pending: message.pending});
+        } catch {
+          throw failure('state', 'The host’s state doesn’t fit this game');
+        }
+      }
+      return undefined;
+    case 'netplay_state_wanted':
+      room?.engine.stateWanted(message.to);
+      return undefined;
+    case 'netplay_stop':
+      if (room) {
+        room = null;
+        setPaused(true);
+      }
+      return undefined;
     default:
       return undefined;
+  }
+}
+
+function notInRoom() {
+  if (room) {
+    throw failure('room', 'Not in a room game');
   }
 }
 
@@ -195,6 +263,7 @@ async function load(message) {
   }
   setPaused(true);
   game = null;
+  room = null;
 
   let core;
   try {
@@ -217,6 +286,11 @@ async function load(message) {
     sramHash: current ? stateHash(current) : null,
     sramDirty: false,
     sramChangedAt: 0,
+    // the game before its first frame: a room starts here, whatever ran since (the page loads a room's game without
+    // a battery save)
+    powerOn: core.saveState(),
+    // once it's been a room game its battery save stays here
+    roomPlayed: false,
   };
   document.body.dataset.system = message.system;
   for (const key of pad.querySelectorAll('[data-extra]')) {
@@ -262,7 +336,7 @@ function setPaused(value) {
 // ---- battery saves ----
 
 function checkSaveRam(now) {
-  if (!game || game.sramHash === null) {
+  if (!game || game.sramHash === null || game.roomPlayed) {
     return;
   }
   if (++game.frames % SRAM_CHECK_FRAMES === 0) {
@@ -288,6 +362,11 @@ function postSaveRam(id, always) {
     return;
   }
   if (!always && !game.sramDirty) {
+    return;
+  }
+  if (game.roomPlayed) {
+    game.sramDirty = false;
+    post({type: 'sram', id, data: null});
     return;
   }
   const bytes = game.core.saveRam();
@@ -324,15 +403,25 @@ function step(now) {
   owed = Math.min(owed + (now - last) / (1000 / core.fps), MAX_CATCH_UP);
   last = now;
   let ran = false;
-  // the gamepads once per screen frame (the menu hold is timed here)
-  const pads = owed >= 1 ? gamepadMask(now) : 0;
+  // the gamepads once per screen frame (the menu hold is timed here). A room game's buttons that are off (the page's
+  // menu is open) leave the gamepads to the page, as a paused game does
+  const pads = (owed >= 1 && !room?.muted) ? gamepadMask(now) : 0;
   while (owed >= 1) {
-    core.setInput(0, inputMask(pads));
-    core.runFrame(true, true);
-    queueAudio(core.audio(), core.sampleRate);
-    checkSaveRam(now);
+    if (room) {
+      // the engine runs the frames (none while it waits for someone, two when it catches up) and queues their sound
+      ran = room.engine.tick(room.muted ? 0 : inputMask(pads)).ran > 0 || ran;
+    } else {
+      core.setInput(0, inputMask(pads));
+      core.runFrame(true, true);
+      queueAudio(core.audio(), core.sampleRate);
+      checkSaveRam(now);
+      ran = true;
+    }
     owed -= 1;
-    ran = true;
+  }
+  if (room && now - room.statusAt >= STATUS_MS) {
+    room.statusAt = now;
+    post({type: 'netplay_status', ...room.engine.status()});
   }
   if (ran) {
     draw(core);
@@ -378,6 +467,77 @@ function layout() {
   canvas.style.width = `${cssHeight * aspect}px`;
 }
 new ResizeObserver(layout).observe(screen);
+
+
+// ---- room games ----
+
+function startRoom(message) {
+  const core = requireGame().core;
+  const {ports, local = null, host = null, delay, closed = {}, join = false} = message;
+  if (!Number.isInteger(ports) || ports < 1 || ports > 4 || !(local === null || (Number.isInteger(local) && local >= 0 && local < ports))) {
+    throw failure('bad_request', 'Not a room this player runs');
+  }
+  // a game under way comes as a state from the host (nothing to show until then); a new one starts from power-on
+  if (join) {
+    context.clearRect(0, 0, canvas.width, canvas.height);
+  } else {
+    core.loadState(game.powerOn);
+  }
+  game.roomPlayed = true;
+  game.sramDirty = false;
+  room = {
+    muted: false,
+    statusAt: 0,
+    engine: new Netplay({
+      core,
+      hash: stateHash,
+      ports,
+      local,
+      host,
+      delay: Number.isInteger(delay) ? delay : undefined,
+      closed: (closed && typeof closed === 'object') ? closed : {},
+      join: Boolean(join),
+      frameMs: 1000 / core.fps,
+      now: () => performance.now(),
+      send: (batch) => post({type: 'netplay_send', ...batch}),
+      wantState: () => post({type: 'netplay_want_state'}),
+      stateOut: ({to, f, data, pending}) => post({type: 'netplay_state_out', to, f, data: toBase64(data), pending}),
+      onFrame: () => queueAudio(core.audio(), core.sampleRate),
+    }),
+  };
+  owed = 0;
+  setPaused(false);
+}
+
+// the buttons off (the page's menu is open) and back on; the game itself goes on for everyone
+function setMuted(value) {
+  room.muted = value;
+  if (value) {
+    keysHeld.clear();
+    touches.clear();
+    for (const hold of padHolds.values()) {
+      hold.settled = true;
+    }
+    drawPad();
+  }
+}
+
+function toBase64(bytes) {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(binary);
+}
+
+function fromBase64(text) {
+  const binary = atob(text);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
 
 
 // ---- sound ----
@@ -561,7 +721,7 @@ window.addEventListener('keydown', (event) => {
     return;
   }
   event.preventDefault();
-  if (!paused) {
+  if (!paused && !room?.muted) {
     keysHeld.add(button);
   }
 });
@@ -609,7 +769,7 @@ function onPointer(event) {
       // a pointer the browser no longer tracks: the press still counts
     }
   }
-  touches.set(event.pointerId, paused ? [] : buttonsAt(event.clientX, event.clientY));
+  touches.set(event.pointerId, (paused || room?.muted) ? [] : buttonsAt(event.clientX, event.clientY));
   drawPad();
 }
 

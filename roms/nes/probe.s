@@ -1,5 +1,6 @@
-; The probe's NES test game (ours, MIT): the backdrop colour follows a frame counter, the buttons and a 16-bit LFSR, so
-; every input changes the state, and A holds a 440 Hz tone on pulse 1 (the audio check). NROM, 16 KB PRG, 8 KB blank CHR.
+; The probe's NES test game (ours, MIT): the backdrop colour follows a frame counter, both pads' buttons and a 16-bit
+; LFSR, so every input on either port changes the state (netplay's tests play two people), and A on pad 1 holds a 440 Hz
+; tone on pulse 1 (the audio check). NROM, 16 KB PRG, 8 KB blank CHR.
 
 .segment "HEADER"
   .byte "NES", $1A, 1, 1, $00, $00
@@ -8,6 +9,7 @@
 .segment "ZEROPAGE"
 frame:    .res 1
 pad:      .res 1
+pad2:     .res 1
 previous: .res 1
 seed:     .res 2
 color:    .res 1
@@ -62,13 +64,15 @@ main:
   jsr read_pad
   jsr step_seed
   jsr tone
-  ; colour = (frame / 8 + pad + seed & 3) & $3F, never $xD (the "blacker than black" column)
+  ; colour = (frame / 8 + pad + pad2 + seed & 3) & $3F, never $xD (the "blacker than black" column)
   lda frame
   lsr
   lsr
   lsr
   clc
   adc pad
+  clc
+  adc pad2
   sta color
   lda seed
   and #$03
@@ -98,6 +102,9 @@ read_pad:
   lda $4016
   lsr
   rol pad
+  lda $4017
+  lsr
+  rol pad2
   dex
   bne @bit
   rts

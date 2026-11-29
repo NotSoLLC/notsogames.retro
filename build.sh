@@ -14,5 +14,5 @@ for target in ../notsogames.com-web/public/retro ../activity-test/public/retro; 
 done
 # the player page only where people play (activity-test has the probe alone)
 mkdir -p ../notsogames.com-web/public/retro/player
-cp player/index.html player/player.js player/player.css ../notsogames.com-web/public/retro/player/
+cp player/index.html player/player.js player/netplay.js player/player.css ../notsogames.com-web/public/retro/player/
 ls -la dist

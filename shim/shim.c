@@ -292,6 +292,15 @@ EMSCRIPTEN_KEEPALIVE int nr_load(uint8_t *data, size_t size, char *path) {
   }
   retro_set_controller_port_device(0, RETRO_DEVICE_JOYPAD);
   retro_set_controller_port_device(1, RETRO_DEVICE_JOYPAD);
+  // FCEUmm reads players 3 and 4 only once their ports are set (it starts them as "none"). JOYPAD is its "auto": a
+  // game in its Four Score or Famicom 4-player list gets them, any other keeps the plain two-pad reads (a Four Score
+  // changes what a game sees past the 8th read). Port 4, the Famicom expansion, last: it turns the Four Score back off
+  // when the game uses the Famicom adapter instead. Other cores keep their two ports (Supafaust's multitap is off)
+  if (strcmp(system_info.library_name, "FCEUmm") == 0) {
+    retro_set_controller_port_device(2, RETRO_DEVICE_JOYPAD);
+    retro_set_controller_port_device(3, RETRO_DEVICE_JOYPAD);
+    retro_set_controller_port_device(4, RETRO_DEVICE_JOYPAD);
+  }
   return 1;
 }
 

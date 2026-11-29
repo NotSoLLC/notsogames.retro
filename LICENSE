@@ -1,0 +1,32 @@
+This licence covers the files in this repository written for it: shim/, player/, roms/, test/, the Dockerfile,
+build.sh, link.sh and the docs. It does not cover the emulator cores, which the Dockerfile downloads at pinned
+commits and which keep their own licences (copied into dist/ by each build, and listed in the README):
+
+- FCEUmm (NES): GNU General Public License, version 2 or later, see dist/fceumm.LICENSE.txt
+- Beetle Supafaust (SNES): GNU General Public License, version 2 or later, see dist/supafaust.LICENSE.txt
+- mGBA (GBA, GB/GBC): Mozilla Public License 2.0, see dist/mgba.LICENSE.txt
+
+A built core (dist/<core>.wasm) is the core and shim/shim.c linked together and is distributed under the core's
+licence. This repository, with the Dockerfile's pinned commits, is that build's corresponding source.
+
+MIT License
+
+Copyright (c) 2026 Not So LLC (d/b/a NotSoCompany) and NotSoGames Retro contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

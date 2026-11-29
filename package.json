@@ -1,5 +1,6 @@
 {
   "name": "notsogames-retro",
   "private": true,
-  "type": "module"
+  "type": "module",
+  "license": "MIT"
 }
