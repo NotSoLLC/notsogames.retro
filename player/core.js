@@ -195,3 +195,61 @@ export function stateHash(bytes) {
   }
   return (hash >>> 0).toString(16).padStart(8, '0');
 }
+
+// Supafaust's states (Mednafen's format: sections of a 32-byte name and 8 more bytes, "MDFNRINP" first) carry 16
+// bytes that aren't the game's: the first 12 of the "SNES" section and the first 4 of "APU" hold whatever memory was
+// there when the state was written (found 2026-11-30: they change with the shim's video conversion and with state
+// loads, while the game runs on identically and the next frame's state is equal again). Two browsers playing the same
+// game would see different hashes, so the desync check leaves them out
+const MEDNAFEN_FIRST = 'MDFNRINP';
+const MEDNAFEN_NOT_GAME = [['SNES', 12], ['APU', 4]];
+
+// the desync check's hash: stateHash of what in a save state is the game's
+export function gameHash(bytes) {
+  if (!startsWith(bytes, MEDNAFEN_FIRST) || bytes.length < 40) {
+    return stateHash(bytes);
+  }
+  // the 8 bytes after a section's name are the same for every section: found after the first one's
+  const marker = bytes.subarray(32, 40);
+  let copy = null;
+  for (const [ name, count ] of MEDNAFEN_NOT_GAME) {
+    const needle = new Uint8Array(40);
+    for (let i = 0; i < name.length; i++) {
+      needle[i] = name.charCodeAt(i);
+    }
+    needle.set(marker, 32);
+    const at = indexOf(bytes, needle);
+    if (at < 0) {
+      continue;
+    }
+    copy ??= bytes.slice();
+    copy.fill(0, at + 40, Math.min(copy.length, at + 40 + count));
+  }
+  return stateHash(copy ?? bytes);
+}
+
+function startsWith(bytes, text) {
+  if (bytes.length < text.length) {
+    return false;
+  }
+  for (let i = 0; i < text.length; i++) {
+    if (bytes[i] !== text.charCodeAt(i)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function indexOf(bytes, needle) {
+  const first = needle[0];
+  const last = bytes.length - needle.length;
+  outer: for (let at = bytes.indexOf(first); at >= 0 && at <= last; at = bytes.indexOf(first, at + 1)) {
+    for (let i = 1; i < needle.length; i++) {
+      if (bytes[at + i] !== needle[i]) {
+        continue outer;
+      }
+    }
+    return at;
+  }
+  return -1;
+}

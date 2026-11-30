@@ -4,7 +4,7 @@
 // page keeps the games and saves; this page never stores, fetches or sends a game anywhere. A game's bytes arrive in a
 // message and go straight into the core.
 //
-// Messages, both ways: {protocol: 'nsg-retro', v: 2, type, id?, ...}. `id` pairs an answer with its request.
+// Messages, both ways: {protocol: 'nsg-retro', v: 3, type, id?, ...}. `id` pairs an answer with its request.
 //   page → player: load {system, rom, sram}, pause, resume, reset, state_save, state_load {data}, sram, settings
 //                  {volume, muted, touch, keys: {button: [KeyboardEvent.code]}}, unload
 //   player → page: ready, loaded {system, core, version, fps, saveRam}, state {data, frame}, state_loaded,
@@ -20,16 +20,29 @@
 //   player → page: netplay_send {f, inputs, ack, hash?} (→ game_retro_input), netplay_want_state {} (→
 //                  game_retro_want_state), netplay_state_out {to, f, data, pending} (→ game_retro_state),
 //                  netplay_status {frame, confirmed, stalled, waiting: [port...], ping, desyncs} about twice a second
+// Both kinds: the host's player sends checkpoint_out {f, data} every 1800 frames (→ game_retro_checkpoint), and a
+//   player coming into a game under way (the host after a reload too) gets the api's checkpoint and its log as
+//   netplay_state / crowd_state with `data` null for power-on and the whole log as `pending`
+// A crowd room (v3; the lockstep engine is crowd.js: the api merges everyone's buttons, every browser runs the result):
+//   page → player: crowd_start {ports, local: port | null, host: boolean, buffer, join} after load (power-on, or with
+//                  `join` it waits for crowd_state), crowd_team {local}, crowd_host {host}, crowd_frames {f, masks} (a
+//                  tick; ones that come before crowd_start are kept for it), crowd_hash {f, h} (the host's),
+//                  crowd_state {f, data, pending}, crowd_state_wanted {to}, crowd_stop
+//   player → page: crowd_press {held} (the local held mask on every change, only while on a team; never put on the
+//                  core here), crowd_hash_out {f, h} (the host's, every 60 frames), crowd_want_state {},
+//                  crowd_state_out {to, f, data, pending}, crowd_status {frame, newest, behind, stalled, desyncs} about
+//                  twice a second
 //   States go both ways as base64 (`data`, the socket's form). A room game never pauses: pause and resume only take
 //   this player's buttons off and give them back, reset and save states are refused (`room`), and its battery save
 //   never reaches the page (rooms start from empty SRAM; a room's progress isn't the viewer's own save)
 
-import { BUTTONS, RetroCore, stateHash } from '../core.js';
+import { BUTTONS, RetroCore, gameHash, stateHash } from '../core.js';
+import { Crowd } from './crowd.js';
 import { Netplay } from './netplay.js';
 
 
 const PROTOCOL = 'nsg-retro';
-const VERSION = 2;
+const VERSION = 3;
 // the cores and test games sit one folder up (/retro/ on notsogames.com, /games/retro/ in the Activity)
 const BASE = new URL('../', import.meta.url);
 const CORES = Object.freeze({
@@ -68,8 +81,10 @@ const SRAM_CHECK_FRAMES = 30;
 const SRAM_SETTLE_MS = 1000;
 // the d-pad's middle, where a finger presses nothing (px)
 const DPAD_DEAD_ZONE = 12;
-// how often a room game's netplay_status goes to the page
+// how often a room game's netplay_status / crowd_status goes to the page
 const STATUS_MS = 500;
+// crowd ticks kept from before crowd_start (the round's clock runs from its start, the game takes a moment to load)
+const EARLY_TICKS_MAX = 600;
 
 
 const screen = document.getElementById('screen');
@@ -80,8 +95,10 @@ const dpad = document.getElementById('dpad');
 
 const modules = new Map();
 let game = null;
-// the room game being played: {engine, muted, statusAt}
+// the room game being played: {kind: 'versus' | 'crowd', engine, muted, statusAt}
 let room = null;
+// crowd ticks that came while no room game ran yet, for the next crowd_start
+let earlyTicks = [];
 let paused = true;
 let owed = 0;
 let last = 0;
@@ -182,6 +199,7 @@ async function handle(message) {
       return undefined;
     case 'unload':
       room = null;
+      earlyTicks = [];
       if (game) {
         postSaveRam(message.id ?? null, true);
         game = null;
@@ -195,34 +213,53 @@ async function handle(message) {
       startRoom(message);
       return undefined;
     case 'netplay_input':
-      room?.engine.receiveInput(message);
+      engineOf('versus')?.receiveInput(message);
       return undefined;
     case 'netplay_closed':
-      room?.engine.close(message.port, message.after);
+      engineOf('versus')?.close(message.port, message.after);
       return undefined;
     case 'netplay_host':
-      room?.engine.setHost(message.host);
+      engineOf('versus')?.setHost(message.host);
       return undefined;
     case 'netplay_state':
-      if (room) {
-        if (typeof message.data !== 'string') {
-          throw failure('bad_request', 'no state');
-        }
-        try {
-          room.engine.loadState({f: message.f, data: fromBase64(message.data), pending: message.pending});
-        } catch {
-          throw failure('state', 'The host’s state doesn’t fit this game');
-        }
-      }
+      loadRoomState('versus', message);
       return undefined;
     case 'netplay_state_wanted':
-      room?.engine.stateWanted(message.to);
+      engineOf('versus')?.stateWanted(message.to);
       return undefined;
     case 'netplay_stop':
-      if (room) {
-        room = null;
-        setPaused(true);
+      stopRoom('versus');
+      return undefined;
+    case 'crowd_start':
+      startCrowd(message);
+      return undefined;
+    case 'crowd_team':
+      engineOf('crowd')?.setLocal(message.local ?? null);
+      return undefined;
+    case 'crowd_host':
+      engineOf('crowd')?.setHost(message.host === true);
+      return undefined;
+    case 'crowd_frames':
+      if (room?.kind === 'crowd') {
+        room.engine.receiveFrames(message);
+      } else if (!room) {
+        earlyTicks.push({f: message.f, masks: message.masks});
+        if (earlyTicks.length > EARLY_TICKS_MAX) {
+          earlyTicks.shift();
+        }
       }
+      return undefined;
+    case 'crowd_hash':
+      engineOf('crowd')?.receiveHash(message);
+      return undefined;
+    case 'crowd_state':
+      loadRoomState('crowd', message);
+      return undefined;
+    case 'crowd_state_wanted':
+      engineOf('crowd')?.stateWanted(message.to);
+      return undefined;
+    case 'crowd_stop':
+      stopRoom('crowd');
       return undefined;
     default:
       return undefined;
@@ -264,6 +301,7 @@ async function load(message) {
   setPaused(true);
   game = null;
   room = null;
+  earlyTicks = [];
 
   let core;
   try {
@@ -408,7 +446,8 @@ function step(now) {
   const pads = (owed >= 1 && !room?.muted) ? gamepadMask(now) : 0;
   while (owed >= 1) {
     if (room) {
-      // the engine runs the frames (none while it waits for someone, two when it catches up) and queues their sound
+      // the engine runs the frames (none while it waits for someone or for the game, more when it catches up) and
+      // queues the sound of the ones it shows
       ran = room.engine.tick(room.muted ? 0 : inputMask(pads)).ran > 0 || ran;
     } else {
       core.setInput(0, inputMask(pads));
@@ -421,7 +460,7 @@ function step(now) {
   }
   if (room && now - room.statusAt >= STATUS_MS) {
     room.statusAt = now;
-    post({type: 'netplay_status', ...room.engine.status()});
+    post({type: (room.kind === 'crowd') ? 'crowd_status' : 'netplay_status', ...room.engine.status()});
   }
   if (ran) {
     draw(core);
@@ -472,41 +511,115 @@ new ResizeObserver(layout).observe(screen);
 // ---- room games ----
 
 function startRoom(message) {
-  const core = requireGame().core;
   const {ports, local = null, host = null, delay, closed = {}, join = false} = message;
   if (!Number.isInteger(ports) || ports < 1 || ports > 4 || !(local === null || (Number.isInteger(local) && local >= 0 && local < ports))) {
     throw failure('bad_request', 'Not a room this player runs');
   }
-  // a game under way comes as a state from the host (nothing to show until then); a new one starts from power-on
-  if (join) {
-    context.clearRect(0, 0, canvas.width, canvas.height);
-  } else {
-    core.loadState(game.powerOn);
-  }
-  game.roomPlayed = true;
-  game.sramDirty = false;
+  const core = enterRoom(join);
   room = {
+    kind: 'versus',
     muted: false,
     statusAt: 0,
     engine: new Netplay({
       core,
-      hash: stateHash,
+      hash: gameHash,
       ports,
       local,
       host,
       delay: Number.isInteger(delay) ? delay : undefined,
       closed: (closed && typeof closed === 'object') ? closed : {},
       join: Boolean(join),
+      powerOn: game.powerOn,
       frameMs: 1000 / core.fps,
       now: () => performance.now(),
       send: (batch) => post({type: 'netplay_send', ...batch}),
       wantState: () => post({type: 'netplay_want_state'}),
       stateOut: ({to, f, data, pending}) => post({type: 'netplay_state_out', to, f, data: toBase64(data), pending}),
+      checkpoint: ({f, data}) => post({type: 'checkpoint_out', f, data: toBase64(data)}),
       onFrame: () => queueAudio(core.audio(), core.sampleRate),
     }),
   };
   owed = 0;
   setPaused(false);
+}
+
+function startCrowd(message) {
+  const {ports, local = null, host = false, buffer, join = false} = message;
+  if (!Number.isInteger(ports) || ports < 1 || ports > 4 || !(local === null || (Number.isInteger(local) && local >= 0 && local < ports))) {
+    throw failure('bad_request', 'Not a room this player runs');
+  }
+  const core = enterRoom(join);
+  const engine = new Crowd({
+    core,
+    hash: gameHash,
+    ports,
+    local,
+    host: host === true,
+    buffer: Number.isInteger(buffer) ? buffer : undefined,
+    join: Boolean(join),
+    powerOn: game.powerOn,
+    now: () => performance.now(),
+    press: ({held}) => post({type: 'crowd_press', held}),
+    hashOut: ({f, h}) => post({type: 'crowd_hash_out', f, h}),
+    wantState: () => post({type: 'crowd_want_state'}),
+    stateOut: ({to, f, data, pending}) => post({type: 'crowd_state_out', to, f, data: toBase64(data), pending}),
+    checkpoint: ({f, data}) => post({type: 'checkpoint_out', f, data: toBase64(data)}),
+    onFrame: () => queueAudio(core.audio(), core.sampleRate),
+  });
+  for (const early of earlyTicks) {
+    engine.receiveFrames(early);
+  }
+  earlyTicks = [];
+  room = {kind: 'crowd', muted: false, statusAt: 0, engine};
+  owed = 0;
+  setPaused(false);
+}
+
+// the loaded game made ready for a room: back at power-on (the solo frames since the load don't count). A game under
+// way comes as a state from the host, nothing to show until then. One frame runs first, whatever ran before: a
+// Supafaust core that has never run a frame plays on differently from a state it loads (found 2026-11-30,
+// test/netplay.mjs), and a room may load the host's state at any time
+function enterRoom(join) {
+  const core = requireGame().core;
+  core.runFrame(false, false);
+  core.loadState(game.powerOn);
+  if (join) {
+    context.clearRect(0, 0, canvas.width, canvas.height);
+  }
+  game.roomPlayed = true;
+  game.sramDirty = false;
+  return core;
+}
+
+// the running room's engine when it's this kind of room (a versus message in a crowd room, or the other way round,
+// does nothing)
+function engineOf(kind) {
+  return (room?.kind === kind) ? room.engine : null;
+}
+
+function loadRoomState(kind, message) {
+  const engine = engineOf(kind);
+  if (!engine) {
+    return;
+  }
+  // null: the api has no checkpoint yet, the game starts from power-on and runs the whole log
+  if (typeof message.data !== 'string' && message.data !== null) {
+    throw failure('bad_request', 'no state');
+  }
+  try {
+    const data = (message.data === null) ? null : fromBase64(message.data);
+    engine.loadState({f: message.f, data, pending: message.pending});
+  } catch {
+    throw failure('state', 'The host’s state doesn’t fit this game');
+  }
+}
+
+function stopRoom(kind) {
+  earlyTicks = [];
+  if (engineOf(kind)) {
+    room = null;
+    setPaused(true);
+  }
 }
 
 // the buttons off (the page's menu is open) and back on; the game itself goes on for everyone

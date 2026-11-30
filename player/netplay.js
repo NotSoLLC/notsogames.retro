@@ -8,10 +8,16 @@
 // inputs are what each port holds while it runs. A player plays its own port `delay` frames ahead (it samples the
 // buttons for frame + delay each tick), guesses the other ports as their last known buttons, and when a real batch
 // says otherwise goes back to the saved state at the first wrong frame and runs again without video or audio. Ports
-// are 0..3 (the NES's two pads and the Four Score's two more); `ports` is how many the round uses.
+// are 0..3 (the NES's two pads and the Four Score's two more; the SNES's two, its multitap stays off); `ports` is how
+// many the round uses. Nothing here knows the console: the core and its state are opaque bytes.
 //
 // A watcher (`local` null) has no port and never guesses: it runs only frames every port's inputs are known for, a
 // little behind the players, and joins a game under way from a state the host sends (`join`).
+//
+// Anyone coming into a game under way, the host after a reload included, can also restore from the api's checkpoint
+// (the host's state, uploaded every CHECKPOINT_EVERY frames, `checkpoint`) and every input relayed since: the same
+// loadState, with `data` null for power-on and the whole log as `pending`, then confirmed frames run fast up to the
+// others.
 
 // frames a player may run past the newest known input of a remote port before it waits for it
 export const WINDOW = 10;
@@ -36,8 +42,14 @@ const WANT_STATE_MS = 5000;
 // a closed port's inputs up to its last frame come before the close; ones that never come are taken as guessed
 // after this many frames (the desync check catches a wrong guess)
 const CLOSED_FILL = 30;
-// what a state from the host carries after it, per port
+// what a state from the host carries after it, per port (the api's limit for a host's state; a restore's log has none)
 export const PENDING_MAX = 64;
+// the host uploads its newest confirmed state every this many frames (30 s), for anyone restoring later
+export const CHECKPOINT_EVERY = 1800;
+// more than RESTORE_PAST confirmed frames ahead of where this player is (restored from a checkpoint, the log
+// running far past it): up to RESTORE_FAST of them a tick, shown once
+const RESTORE_PAST = 20;
+const RESTORE_FAST = 30;
 // a watcher keeps this many known frames ahead of what it shows (the batches come every SEND_EVERY frames), catches up
 // with two frames a tick past twice that, and runs up to WATCH_FAST a tick (shown once) when it's far behind
 const WATCH_LAG = 4;
@@ -54,9 +66,9 @@ const noop = () => undefined;
 
 export class Netplay {
   constructor({
-    core, hash, ports, local = null, host = null, delay = DELAY_MIN, closed = {}, join = false,
+    core, hash, ports, local = null, host = null, delay = DELAY_MIN, closed = {}, join = false, powerOn = null,
     frameMs = 1000 / 60, now = () => performance.now(),
-    send = noop, wantState = noop, stateOut = noop, onFrame = noop,
+    send = noop, wantState = noop, stateOut = noop, checkpoint = noop, onFrame = noop,
   }) {
     if (!Number.isInteger(ports) || ports < 1 || ports > PORTS_MAX) {
       throw new Error('ports must be 1..4');
@@ -71,7 +83,9 @@ export class Netplay {
     this.host = Number.isInteger(host) ? host : null;
     this.frameMs = frameMs;
     this.now = now;
-    this.out = {send, wantState, stateOut, onFrame};
+    // the game before its first frame, for a restore with no checkpoint yet
+    this.powerOn = (powerOn instanceof Uint8Array) ? powerOn : null;
+    this.out = {send, wantState, stateOut, checkpoint, onFrame};
     this.delay = clamp(Math.round(delay), DELAY_MIN, DELAY_MAX);
 
     this.frame = 0;
@@ -100,6 +114,7 @@ export class Netplay {
     this.hostHashes = new Map();
     this.hashQueue = [];
     this.nextHash = HASH_EVERY;
+    this.nextCheckpoint = CHECKPOINT_EVERY;
     this.desyncs = 0;
     this.wantedAt = -Infinity;
     this.resyncing = false;
@@ -202,12 +217,17 @@ export class Netplay {
   }
 
   // the host's state at `f` and the inputs it had after it ([port, f0, [mask...]] each): load it and carry on. A
-  // player then runs again up to where it was, so its own timing doesn't jump
+  // player then runs again up to where it was, so its own timing doesn't jump. A restore is the same with the api's
+  // checkpoint (`data` null: power-on, nothing uploaded yet) and every batch relayed since, overlapping ones and ones
+  // from before `f` included; this player's own port's inputs in it are what the others already have, kept as they are
   loadState({f, data, pending}) {
-    if (!Number.isInteger(f) || f < 0 || !(data instanceof Uint8Array)) {
+    if (!Number.isInteger(f) || f < 0 || !(data instanceof Uint8Array || data === null)) {
       throw new Error('Not a netplay state');
     }
-    this.core.loadState(data);
+    if (data === null && !this.powerOn) {
+      throw new Error('No power-on state to start from');
+    }
+    this.core.loadState(data ?? this.powerOn);
     const was = this.frame;
     this.frame = f;
     this.states.clear();
@@ -220,6 +240,7 @@ export class Netplay {
     }
     this.hashQueue = this.hashQueue.filter((entry) => entry.f < f);
     this.nextHash = Math.max(HASH_EVERY, Math.ceil(f / HASH_EVERY) * HASH_EVERY);
+    this.nextCheckpoint = (Math.floor(f / CHECKPOINT_EVERY) + 1) * CHECKPOINT_EVERY;
     for (let port = 0; port < this.ports; port++) {
       const store = this.masks[port];
       for (const frame of [...store.keys()]) {
@@ -248,6 +269,16 @@ export class Netplay {
       if (port === this.local) {
         if (this.known[port] < f - 1) {
           this.known[port] = f - 1;
+        }
+        // this player's own inputs the others already have (a restore after a reload): scheduled, never changed
+        const store = this.masks[port];
+        let known = this.known[port];
+        while (store.has(known + 1)) {
+          known++;
+        }
+        if (known > this.known[port]) {
+          this.known[port] = known;
+          this.last[port] = store.get(known);
         }
         continue;
       }
@@ -294,7 +325,11 @@ export class Netplay {
       runs = 0;
     } else {
       const {ahead, behind} = this.timing();
-      if (ahead > SYNC_AHEAD && this.ticks % SYNC_SKIP === 0) {
+      const far = this.knownUntil() - this.frame;
+      if (far > RESTORE_PAST) {
+        runs = Math.min(far, RESTORE_FAST);
+        this.stats.caughtUp += runs - 1;
+      } else if (ahead > SYNC_AHEAD && this.ticks % SYNC_SKIP === 0) {
         runs = 0;
         this.stats.skipped++;
       } else if (behind > CATCH_UP_BEHIND && this.ticks % CATCH_UP_EVERY === 0) {
@@ -304,7 +339,8 @@ export class Netplay {
     }
     let ran = 0;
     for (let i = 0; i < runs && !this.mustWait(); i++) {
-      this.run(true);
+      // a fast catch-up shows only its last frame
+      this.run(runs <= 2 || i === runs - 1);
       ran++;
     }
     if (this.ticks % SEND_EVERY === 0) {
@@ -533,6 +569,18 @@ export class Netplay {
         }
         this.ownHash(this.nextHash, state);
       }
+      while (this.nextCheckpoint <= until) {
+        const frame = this.nextCheckpoint;
+        const state = this.states.get(frame) ?? ((frame === this.frame) ? this.core.saveState() : null);
+        if (!state && frame >= this.frame) {
+          break;
+        }
+        // only the host's count; a state already let go of (it confirmed far past it at once) is skipped
+        if (state && this.isHost && !this.closed.has(this.local)) {
+          this.out.checkpoint({f: frame, data: state.slice()});
+        }
+        this.nextCheckpoint = frame + CHECKPOINT_EVERY;
+      }
     }
     if (this.wanted.length > 0) {
       this.wanted = this.wanted.filter((to) => !this.answerState(to, until));
@@ -567,6 +615,10 @@ export class Netplay {
   }
 
   askState() {
+    // the host has nobody to ask (a host that came back restores from the api's checkpoint)
+    if (this.isHost) {
+      return;
+    }
     const now = this.now();
     if (now - this.wantedAt < WANT_STATE_MS) {
       return;
