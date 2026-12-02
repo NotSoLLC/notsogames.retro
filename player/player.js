@@ -179,7 +179,7 @@ async function handle(message) {
     }
     case 'state_load':
       notInRoom();
-      if (!(message.data instanceof ArrayBuffer)) {
+      if (!(message.data instanceof ArrayBuffer) || message.data.byteLength === 0 || message.data.byteLength > 4 * 1024 * 1024) {
         throw failure('bad_request', 'no state');
       }
       requireGame();
@@ -242,7 +242,7 @@ async function handle(message) {
     case 'crowd_frames':
       if (room?.kind === 'crowd') {
         room.engine.receiveFrames(message);
-      } else if (!room) {
+      } else if (!room && Number.isInteger(message.f) && message.f >= 0 && Array.isArray(message.masks) && message.masks.length <= 4) {
         earlyTicks.push({f: message.f, masks: message.masks});
         if (earlyTicks.length > EARLY_TICKS_MAX) {
           earlyTicks.shift();
@@ -644,6 +644,9 @@ function toBase64(bytes) {
 }
 
 function fromBase64(text) {
+  if (typeof text !== 'string' || text.length === 0 || text.length > 1_450_000) {
+    throw new Error('State data out of bounds');
+  }
   const binary = atob(text);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) {

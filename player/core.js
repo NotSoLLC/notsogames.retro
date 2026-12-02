@@ -141,7 +141,13 @@ export class RetroCore {
   saveState() {
     const m = this.module;
     const size = m._nr_state_size();
+    if (!Number.isInteger(size) || size <= 0 || size > 4 * 1024 * 1024) {
+      throw new Error('Save state size invalid');
+    }
     const pointer = m._malloc(size);
+    if (!pointer) {
+      throw new Error('Save state allocation failed');
+    }
     try {
       if (m._nr_state_save(pointer, size) !== 1) {
         throw new Error('Save state failed');
@@ -153,8 +159,14 @@ export class RetroCore {
   }
 
   loadState(state) {
+    if (!(state instanceof Uint8Array) || state.length === 0 || state.length > 4 * 1024 * 1024) {
+      throw new Error('Invalid state size');
+    }
     const m = this.module;
     const pointer = m._malloc(state.length);
+    if (!pointer) {
+      throw new Error('Load state allocation failed');
+    }
     try {
       m.HEAPU8.set(state, pointer);
       if (m._nr_state_load(pointer, state.length) !== 1) {

@@ -61,6 +61,16 @@ const WATCH_STALLED = 30;
 const KEEP_LOCAL = 600;
 const KEEP_REMOTE = 120;
 const PORTS_MAX = 4;
+const MAX_FRAME = 0x7FFFFFFF;
+const MAX_STATE_BYTES = 1024 * 1024;
+const MAX_PENDING_ENTRIES = 8192;
+const MAX_WANTED = 32;
+const MAX_CLOSED_FILL_BATCH = 1800;
+const MAX_FUTURE_FRAMES = 600;
+const MAX_PORT_MASKS = 1024;
+const MAX_ADVANTAGE_SAMPLE = 60;
+const MAX_PENDING_TOTAL_MASKS = 8192;
+const MAX_SYNC_CATCHUP_FRAMES = 120;
 
 const noop = () => undefined;
 
@@ -142,17 +152,24 @@ export class Netplay {
   // a remote player's batch: masks for frames f, f + 1, …, its acks per port and now and then its state hash
   receiveInput({port, f, inputs, ack, hash}) {
     if (!Number.isInteger(port) || port < 0 || port >= this.ports || port === this.local
-      || !Number.isInteger(f) || f < 0 || !Array.isArray(inputs)) {
+      || !Number.isInteger(f) || f < 0 || f > MAX_FRAME || f > this.frame + MAX_FUTURE_FRAMES
+      || !Array.isArray(inputs) || inputs.length === 0 || inputs.length > BATCH_MAX) {
       return;
     }
     const after = this.closed.get(port);
     const store = this.masks[port];
     for (let i = 0; i < inputs.length; i++) {
       const frame = f + i;
+      if (frame > MAX_FRAME || frame > this.frame + MAX_FUTURE_FRAMES || !Number.isInteger(inputs[i])) {
+        continue;
+      }
       if (after !== undefined && frame > after) {
         break;
       }
       if (frame > this.known[port]) {
+        if (!store.has(frame) && store.size >= MAX_PORT_MASKS) {
+          break;
+        }
         store.set(frame, inputs[i] & 0xFFFF);
       }
     }
@@ -167,11 +184,13 @@ export class Netplay {
     // A full batch is a resend from far back, not its newest
     if (this.local !== null && inputs.length > 0 && inputs.length < BATCH_MAX) {
       const flight = (this.rtt[port] ?? 0) / 2 / this.frameMs;
-      const sample = this.known[this.local] - (f + inputs.length - 1 + flight);
+      const rawSample = this.known[this.local] - (f + inputs.length - 1 + flight);
+      const sample = Math.max(-MAX_ADVANTAGE_SAMPLE, Math.min(MAX_ADVANTAGE_SAMPLE, rawSample));
       const average = this.advantage[port];
       this.advantage[port] = (average === null) ? sample : average + (sample - average) * AVERAGE;
     }
-    if (hash && port === this.host && Number.isInteger(hash.f) && typeof hash.h === 'string') {
+    if (hash && port === this.host && Number.isInteger(hash.f) && hash.f >= 0 && hash.f <= MAX_FRAME
+      && typeof hash.h === 'string' && hash.h.length > 0 && hash.h.length <= 32) {
       this.hostHashes.set(hash.f, hash.h);
       this.compare(hash.f);
     }
@@ -182,7 +201,7 @@ export class Netplay {
     if (!Number.isInteger(port) || port < 0 || port >= this.ports || !Number.isInteger(after) || this.closed.has(port)) {
       return;
     }
-    after = Math.max(-1, after);
+    after = Math.min(MAX_FRAME, Math.max(-1, after));
     this.closed.set(port, after);
     const store = this.masks[port];
     for (const frame of [...store.keys()]) {
@@ -211,7 +230,8 @@ export class Netplay {
   // someone asked the host for a state (a desync, or a watcher joining): answered on the next tick, after any
   // rollback, with the newest confirmed state
   stateWanted(to) {
-    if (!this.wanted.includes(to)) {
+    const validTo = (typeof to === 'string' && to.length > 0 && to.length <= 64) || (Number.isInteger(to) && to >= 0);
+    if (validTo && !this.wanted.includes(to) && this.wanted.length < MAX_WANTED) {
       this.wanted.push(to);
     }
   }
@@ -221,7 +241,8 @@ export class Netplay {
   // checkpoint (`data` null: power-on, nothing uploaded yet) and every batch relayed since, overlapping ones and ones
   // from before `f` included; this player's own port's inputs in it are what the others already have, kept as they are
   loadState({f, data, pending}) {
-    if (!Number.isInteger(f) || f < 0 || !(data instanceof Uint8Array || data === null)) {
+    if (!Number.isInteger(f) || f < 0 || f > MAX_FRAME
+      || !(data === null || (data instanceof Uint8Array && data.length > 0 && data.length <= MAX_STATE_BYTES))) {
       throw new Error('Not a netplay state');
     }
     if (data === null && !this.powerOn) {
@@ -251,17 +272,23 @@ export class Netplay {
     }
     // the host's inputs after the state fill what this side doesn't have (both are the same real inputs, and a port's
     // own are what it scheduled)
-    for (const entry of Array.isArray(pending) ? pending : []) {
+    let totalPendingMasks = 0;
+    for (const entry of Array.isArray(pending) ? pending.slice(0, MAX_PENDING_ENTRIES) : []) {
+      if (totalPendingMasks >= MAX_PENDING_TOTAL_MASKS) {
+        break;
+      }
       const [ port, f0, list ] = Array.isArray(entry) ? entry : [];
-      if (!Number.isInteger(port) || port < 0 || port >= this.ports || !Number.isInteger(f0) || !Array.isArray(list)) {
+      if (!Number.isInteger(port) || port < 0 || port >= this.ports || !Number.isInteger(f0) || f0 < 0 || !Array.isArray(list)) {
         continue;
       }
       const after = this.closed.get(port);
       const store = this.masks[port];
-      for (let i = 0; i < list.length; i++) {
+      const count = Math.min(list.length, MAX_PENDING_ENTRIES, MAX_PENDING_TOTAL_MASKS - totalPendingMasks);
+      for (let i = 0; i < count; i++) {
         const frame = f0 + i;
-        if (frame >= f && (after === undefined || frame <= after) && !store.has(frame)) {
+        if (frame >= f && frame <= MAX_FRAME && (after === undefined || frame <= after) && !store.has(frame)) {
           store.set(frame, list[i] & 0xFFFF);
+          totalPendingMasks++;
         }
       }
     }
@@ -291,8 +318,10 @@ export class Netplay {
     this.resyncing = false;
     this.stats.resyncs++;
     if (this.local !== null) {
-      while (this.frame < was && !this.mustWait()) {
+      let caught = 0;
+      while (this.frame < was && !this.mustWait() && caught < MAX_SYNC_CATCHUP_FRAMES) {
         this.run(false);
+        caught++;
       }
     }
   }
@@ -543,7 +572,8 @@ export class Netplay {
       }
       if (ahead - this.known[port] > CLOSED_FILL) {
         const store = this.masks[port];
-        for (let frame = this.known[port] + 1; frame <= after; frame++) {
+        const limit = Math.min(after, this.known[port] + MAX_CLOSED_FILL_BATCH);
+        for (let frame = this.known[port] + 1; frame <= limit; frame++) {
           if (!store.has(frame)) {
             store.set(frame, this.last[port]);
           }

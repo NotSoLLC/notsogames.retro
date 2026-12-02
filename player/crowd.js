@@ -43,6 +43,11 @@ const GAP_FILL = 120;
 const STALL_SHOW = 15;
 // at most one state asked for in this long
 const WANT_STATE_MS = 5000;
+const PORTS_MAX = 4;
+const MAX_FRAME = 0x7FFFFFFF;
+const MAX_STATE_BYTES = 1024 * 1024;
+const MAX_PENDING_ENTRIES = 8192;
+const MAX_WANTED = 32;
 // a host that has to join a game under way has nobody to send it a state (the api relays states from the host only):
 // after this long, in case the room's host moves, it starts the game over from power-on at the ticks it has
 const HOST_ALONE_MS = 5000;
@@ -51,7 +56,6 @@ const HOST_ALONE_MS = 5000;
 // little older than where this game is, and the ticks between the two only come once
 const TICKS_KEPT = 6000;
 const KEEP_PLAYED = 100;
-const PORTS_MAX = 4;
 export const BUFFER_DEFAULT = 3;
 const BUFFER_MAX = 20;
 
@@ -113,7 +117,8 @@ export class Crowd {
   // a tick: frames f, f + 1 and f + 2 all run with these masks. They can come out of order (any api process may send
   // one), so they're kept by f
   receiveFrames({f, masks}) {
-    if (!Number.isInteger(f) || f < 0 || f % TICK !== 0 || !Array.isArray(masks)) {
+    if (!Number.isInteger(f) || f < 0 || f > MAX_FRAME || f % TICK !== 0
+      || !Array.isArray(masks) || masks.length === 0 || masks.length > PORTS_MAX) {
       return;
     }
     if (f < this.floor() && !this.waitingState) {
@@ -128,7 +133,7 @@ export class Crowd {
 
   // the host's hash of its state at f
   receiveHash({f, h}) {
-    if (!Number.isInteger(f) || f < 0 || typeof h !== 'string') {
+    if (!Number.isInteger(f) || f < 0 || f > MAX_FRAME || typeof h !== 'string' || h.length === 0 || h.length > 32) {
       return;
     }
     this.hostHashes.set(f, h);
@@ -158,8 +163,12 @@ export class Crowd {
   // someone asked the host for a state (a desync, or a mid-game joiner): the state now and the ticks it has after it.
   // Answered at once (a hidden tab that ticks no frames still answers), or once it has a state itself
   stateWanted(to) {
+    const validTo = (typeof to === 'string' && to.length > 0 && to.length <= 64) || (Number.isInteger(to) && to >= 0);
+    if (!validTo) {
+      return;
+    }
     if (this.waitingState) {
-      if (!this.wanted.includes(to)) {
+      if (!this.wanted.includes(to) && this.wanted.length < MAX_WANTED) {
         this.wanted.push(to);
       }
       return;
@@ -170,7 +179,8 @@ export class Crowd {
   // the host's state at f and the ticks it had from there: load it and carry on. A restore is the same with the api's
   // checkpoint (`data` null: power-on, nothing uploaded yet) and every tick since, ones before `f` included
   loadState({f, data, pending}) {
-    if (!Number.isInteger(f) || f < 0 || !(data instanceof Uint8Array || data === null)) {
+    if (!Number.isInteger(f) || f < 0 || f > MAX_FRAME
+      || !(data === null || (data instanceof Uint8Array && data.length > 0 && data.length <= MAX_STATE_BYTES))) {
       throw new Error('Not a crowd state');
     }
     if (data === null && !this.powerOn) {
@@ -186,9 +196,10 @@ export class Crowd {
     }
     // the host's ticks are the same ones the socket brings: they only fill what isn't here
     const first = f - f % TICK;
-    for (const entry of Array.isArray(pending) ? pending : []) {
+    for (const entry of Array.isArray(pending) ? pending.slice(0, MAX_PENDING_ENTRIES) : []) {
       const [ start, masks ] = Array.isArray(entry) ? entry : [];
-      if (Number.isInteger(start) && start >= first && start % TICK === 0 && Array.isArray(masks) && !this.frames.has(start)) {
+      if (Number.isInteger(start) && start >= first && start <= MAX_FRAME && start % TICK === 0
+        && Array.isArray(masks) && masks.length > 0 && masks.length <= PORTS_MAX && !this.frames.has(start)) {
         this.frames.set(start, this.portMasks(masks));
         this.newest = Math.max(this.newest, start);
       }
