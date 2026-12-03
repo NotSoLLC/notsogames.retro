@@ -213,7 +213,8 @@ export class Netplay {
       this.known[port] = after;
     }
     // frames already run with buttons on it past `after`
-    for (let frame = after + 1; frame < this.frame; frame++) {
+    const scanStart = Math.max(after + 1, this.frame - KEEP_LOCAL);
+    for (let frame = scanStart; frame < this.frame; frame++) {
       const used = this.used.get(frame);
       if (used && used[port] !== 0) {
         this.rollbackFrom = Math.min(this.rollbackFrom, frame);
