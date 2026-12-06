@@ -395,7 +395,7 @@ export class Crowd {
     if (this.powerOn) {
       this.core.loadState(this.powerOn);
     }
-    this.frame = Math.min(...this.frames.keys());
+    this.frame = this.oldestFrame();
     this.waitingState = false;
     this.filling = true;
     this.answerWanted();
@@ -436,9 +436,17 @@ export class Crowd {
     }
   }
 
+  oldestFrame() {
+    let min = Infinity;
+    for (const key of this.frames.keys()) {
+      if (key < min) min = key;
+    }
+    return min;
+  }
+
   trimFrames() {
     while (this.frames.size > TICKS_KEPT) {
-      this.frames.delete(Math.min(...this.frames.keys()));
+      this.frames.delete(this.oldestFrame());
     }
   }
 }
